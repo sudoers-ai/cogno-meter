@@ -25,7 +25,9 @@ import copy
 import logging
 import re
 from dataclasses import dataclass, field
+from typing import Any
 
+from cogno_meter._numbers import usable_number
 from cogno_meter.types import Modality, UsageRecord
 
 # Pure functions: no WARNING/INFO (the budget-block decision is the host's, and
@@ -221,6 +223,12 @@ CACHE_RATE_NOT_MODELLED: dict = {
               "dimension (time) this book does not have",
 }
 
+def _count(value: Any, name: str) -> int:
+    """A usage field as a whole number. ``None`` counts nothing: a record leaves blank the fields that
+    are not of its modality. What is there and cannot be a count raises ``ValueError``."""
+    return 0 if value is None else int(usable_number(value, name))
+
+
 DEFAULT_USD_BRL_RATE = 5.70
 DEFAULT_AUDIO_MULTIPLIER = 2.0
 
@@ -236,6 +244,20 @@ class PriceBook:
     _no_cache_rate_declared: set = field(
         default_factory=set, init=False, repr=False, compare=False)
 
+    def __post_init__(self) -> None:
+        """A book with a number that cannot be one raises ``ValueError`` here, naming the entry,
+        instead of pricing every turn wrong: a multiplier below zero hands tokens back, and a rate of
+        NaN makes a cost no ceiling is ever reached by. A rate of ``None`` is an entry without one."""
+        usable_number(self.usd_brl_rate, "usd_brl_rate")
+        usable_number(self.audio_multiplier, "audio_multiplier")
+        for kind, table in self.rates.items():
+            for model, rate in (table or {}).items():
+                named = {part: rate.get(part) for part in ("input", "output", "cached_input")} if (
+                    isinstance(rate, dict)) else {"rate": rate}
+                for part, number in named.items():
+                    if number is not None:
+                        usable_number(number, f"{kind} {model} {part}")
+
     @classmethod
     def default(cls) -> "PriceBook":
         return cls()
@@ -246,8 +268,8 @@ class PriceBook:
         return cls(
             rates={k: v for k, v in mapping.items()
                    if k in ("llm", "embedding", "stt", "tts")},
-            usd_brl_rate=float(mapping.get("usd_brl_rate", DEFAULT_USD_BRL_RATE)),
-            audio_multiplier=float(mapping.get("audio_multiplier", DEFAULT_AUDIO_MULTIPLIER)),
+            usd_brl_rate=mapping.get("usd_brl_rate", DEFAULT_USD_BRL_RATE),
+            audio_multiplier=mapping.get("audio_multiplier", DEFAULT_AUDIO_MULTIPLIER),
         )
 
     # ── rate resolution: exact → prefix-fuzzy → BARE (no 'provider:' prefix) → _default ──
@@ -462,6 +484,8 @@ class PriceBook:
         omission is DECLARED (see ``_declare_no_cache_rate``). Never a default discount: an
         invented one under-states our own cost, and the daily budget ceiling then fires late.
         """
+        tokens_in = usable_number(tokens_in, "tokens_in")
+        tokens_out = usable_number(tokens_out, "tokens_out")
         rates = self._resolve(self.rates.get("llm", {}), model)
         if not isinstance(rates, dict):
             return 0.0
@@ -469,13 +493,14 @@ class PriceBook:
         output_cost = (tokens_out / 1_000_000) * float(rates.get("output", 0))
         # Clamped to [0, tokens_in]: the cached part is a SUBSET, and a provider payload that
         # over-reports it must not produce a NEGATIVE fresh count (a credit on our own bill).
-        cached = max(0, min(int(cached_tokens or 0), int(tokens_in or 0)))
+        reported = 0 if cached_tokens is None else usable_number(cached_tokens, "cached_tokens", signed=True)
+        cached = max(0, min(int(reported), int(tokens_in)))
         cached_rate = rates.get("cached_input")
         if cached <= 0 or cached_rate is None:
             if cached > 0:
                 self._declare_no_cache_rate(model, cached)
             return (tokens_in / 1_000_000) * input_rate + output_cost
-        fresh = int(tokens_in or 0) - cached
+        fresh = int(tokens_in) - cached
         return (fresh / 1_000_000) * input_rate + \
                (cached / 1_000_000) * float(cached_rate) + output_cost
 
@@ -498,22 +523,25 @@ class PriceBook:
 
     def embedding_cost_usd(self, model: str, tokens: int) -> float:
         rate = self._resolve(self.rates.get("embedding", {}), model)
-        return (tokens / 1_000_000) * float(rate or 0.0)
+        return (usable_number(tokens, "tokens") / 1_000_000) * float(rate or 0.0)
 
     def stt_cost_usd(self, model: str, minutes: float) -> float:
         rate = self._resolve(self.rates.get("stt", {}), model)
-        return float(minutes) * float(rate or 0.0)
+        return float(usable_number(minutes, "minutes")) * float(rate or 0.0)
 
     def tts_cost_usd(self, model: str, chars: int) -> float:
         rate = self._resolve(self.rates.get("tts", {}), model)
-        return (chars / 1_000_000) * float(rate or 0.0)
+        return (usable_number(chars, "chars") / 1_000_000) * float(rate or 0.0)
 
     def usage_cost_usd(self, rec: UsageRecord) -> float:
+        """One record's provider cost. ``ValueError`` for a count that cannot be one."""
         if rec.modality == Modality.LLM:
-            return self.llm_cost_usd(rec.model, int(rec.tokens_in or 0), int(rec.tokens_out or 0),
-                                     int(getattr(rec, "cached_tokens", 0) or 0))
+            return self.llm_cost_usd(rec.model, _count(rec.tokens_in, "tokens_in"),
+                                     _count(rec.tokens_out, "tokens_out"),
+                                     getattr(rec, "cached_tokens", 0))
         if rec.modality == Modality.EMBEDDING:
-            return self.embedding_cost_usd(rec.model, int(rec.tokens_in or 0) or int(rec.tokens_out or 0))
+            return self.embedding_cost_usd(rec.model, _count(rec.tokens_in, "tokens_in")
+                                           or _count(rec.tokens_out, "tokens_out"))
         if rec.modality == Modality.STT:
             return self.stt_cost_usd(rec.model, rec.minutes)
         if rec.modality == Modality.TTS:
@@ -525,9 +553,10 @@ class PriceBook:
         """Tokens that count toward the monthly allowance. LLM/embedding use the
         token counts directly; audio is metered by chars × ``audio_multiplier``.
 
-        Token fields are coerced (``None``/missing → 0): one malformed ledger record must not
-        raise ``TypeError`` and abort billing for the whole period."""
-        tin, tout = int(rec.tokens_in or 0), int(rec.tokens_out or 0)
+        A field that is ``None`` counts nothing: a record that leaves one blank must not abort
+        billing for the whole period. One that is there and cannot be a count (NaN, infinite,
+        negative, a boolean, text) raises ``ValueError``: summed, it would discount the others."""
+        tin, tout = _count(rec.tokens_in, "tokens_in"), _count(rec.tokens_out, "tokens_out")
         if rec.modality == Modality.LLM:
             # ``cached_tokens`` is deliberately NOT subtracted. The plan's allowance is a
             # contract denominated in tokens the customer's turns consumed; whether the
@@ -541,5 +570,6 @@ class PriceBook:
             return tin or tout
         # STT / TTS — always char-metered, scaled up by the audio multiplier.
         if rec.modality in (Modality.STT, Modality.TTS):
-            return int(round((rec.chars or 0) * self.audio_multiplier))
+            multiplier = usable_number(self.audio_multiplier, "audio_multiplier")
+            return int(round((0 if rec.chars is None else usable_number(rec.chars, "chars")) * multiplier))
         return 0

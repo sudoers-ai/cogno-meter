@@ -11,6 +11,7 @@ import logging
 import pickle
 import sys
 from datetime import datetime, timezone
+from decimal import Decimal
 from random import Random
 from types import ModuleType, SimpleNamespace
 
@@ -850,6 +851,16 @@ async def test_an_event_that_does_not_say_when_or_which_says_so_with_a_blank(sdk
     ("customer.created", BillingEvent(EVENT_IGNORED))])
 async def test_the_other_events(sdk, kind, expected):
     assert await parse(kind, {"customer": "cus_1", "id": "sub_1"}) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("amount", [float("nan"), float("inf"), -0.01, True, "12.5", Decimal("nan"), None],
+                         ids=str)
+async def test_no_charge_is_made_of_a_damaged_number(sdk, amount):
+    """A negative one would be a credit, and text is a number nobody checked."""
+    with pytest.raises(ValueError, match="^amount is not a usable number$"):
+        await gateway().create_invoice_item("cus_1", amount=amount, currency="BRL", description="Usage")
+    assert sdk.calls == []
 
 
 # ── the two halves together ───────────────────────────────────────────────────────────────

@@ -35,6 +35,15 @@
   - Currencies whose smallest unit is not one hundredth are refused (`MINOR_UNIT_DIGITS`).
   - `accept_unpaid_checkout=True` and `trust_event_status=False` undo the checks and are marked UNSAFE.
 
+### Changed
+
+- **A damaged number no longer decides a limit or a charge.** NaN, an infinity, a negative, a boolean and
+  numeric text raise `ValueError`, naming the field, in `evaluate_budget`, `compute_bill`, `meter`,
+  `PriceBook` (when it is built), its per-record costs and token counts, and `create_invoice_item`.
+  Before, NaN was under every ceiling and a negative count was a credit.
+  - `evaluate_budget` can raise now. A budget below zero is refused instead of read as "no limit": pass
+    `None` or `0`. A spend or a usage of `None` means "not measured", accepted only where no ceiling is set.
+
 ## 0.1.1 — 2026-11-06 — release to PyPI of the changes merged since 0.1.0
 
 - fix(pricing): o chão que nunca podia disparar — o livro guarda o nome NU, e o que ninguém sabe cobrar passa a ser NOMEADO (#18)

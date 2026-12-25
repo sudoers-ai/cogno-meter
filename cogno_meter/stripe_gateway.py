@@ -33,6 +33,7 @@ from datetime import datetime, timezone
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, Callable, Mapping, NoReturn, Optional, Union
 
+from cogno_meter._numbers import usable_number
 from cogno_meter.billing_events import (
     EVENT_CHECKOUT_COMPLETED,
     EVENT_IGNORED,
@@ -377,9 +378,10 @@ class StripeBillingGateway:
         of duplicating the rate into a Stripe metered price — one place to change it, and no drift
         between the two.
 
-        ``amount`` is in MAJOR units (12.5); see :func:`minor_units`. A currency whose smallest unit
-        is not one hundredth raises ``ValueError`` before anything is sent
-        (:data:`MINOR_UNIT_DIGITS`). ``description`` is printed on the customer's invoice.
+        ``amount`` is in MAJOR units (12.5); see :func:`minor_units`. One that is not a finite number
+        of zero or more, and a currency whose smallest unit is not one hundredth
+        (:data:`MINOR_UNIT_DIGITS`), raise ``ValueError`` before anything is sent. ``description`` is
+        printed on the customer's invoice.
 
         ``idempotency_key`` is what makes a retry safe: if the answer is lost after Stripe accepted
         the item, the same key returns the original instead of charging twice. The same key with
@@ -388,10 +390,11 @@ class StripeBillingGateway:
         if _digits(currency) != 2:
             raise ValueError(f"currency {currency.strip().upper()!r} has {_digits(currency)} decimals; "
                              "only two-decimal currencies can be converted and charged here")
+        cents = minor_units(usable_number(amount, "amount"))
         stripe = self._sdk()
         opts = {"idempotency_key": idempotency_key} if idempotency_key else {}
         item = _ask("create_invoice_item", stripe.InvoiceItem.create,
-                    customer=customer_id, amount=minor_units(amount), currency=currency.lower(),
+                    customer=customer_id, amount=cents, currency=currency.lower(),
                     description=description, **opts)
         return str(getattr(item, "id", "") or "")
 

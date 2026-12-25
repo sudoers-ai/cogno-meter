@@ -82,6 +82,19 @@ bill = meter(period_records, plan=plan, book=book)
 - `provider_cost_usd` / `provider_cost_brl` — the real upstream cost, **transparency
   only** (with BYOK the client pays the provider directly; this is not the charge).
 
+**A damaged number is refused.** NaN, an infinity, a negative, a boolean and text raise `ValueError`,
+with the name of the field and not its value, wherever they would decide a limit or a charge: the
+counts of a record, the plan's terms, the numbers of a `PriceBook` (when it is built), every field of
+`BudgetInputs`, the amount of an invoice item. A `Decimal` is accepted.
+
+* Convert text yourself, where you know what it should be.
+* "No limit" is `None` or `0`. A negative budget is not one.
+* A measurement you do not have is `None`, never `0`. `evaluate_budget` accepts it only where no
+  ceiling is set: with one set it raises, because it cannot say whether the turn fits. Refuse the turn
+  there, or let it run as a decision of your own.
+* In a `UsageRecord`, a token or character count of `None` is a field that is not of that modality, and
+  adds nothing to the billable tokens.
+
 ---
 
 ## 4. The model in one paragraph
