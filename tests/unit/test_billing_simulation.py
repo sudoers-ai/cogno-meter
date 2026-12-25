@@ -39,7 +39,9 @@ LENGTH = {"gold_year": 365 * DAY}                                    # every oth
 OTHER = "a price the host never mapped"
 AGAIN = (1 * HOUR, 3 * HOUR, 8 * HOUR, 24 * HOUR, 36 * HOUR)         # an event answered with an error
 #: The outcomes the guide says to answer with an error.
-COME_AGAIN = {"unknown_customer", "unknown_plan", "unknown_purchase"}
+COME_AGAIN = {"unknown_customer", "unknown_plan", "unknown_purchase", "not_read_back"}
+#: How many of an invoice's lines its webhook carries.
+SHOWN = 10
 
 
 class Life:
@@ -114,7 +116,7 @@ class Life:
     def invoice(self, sub, *lines, kind: str = "paid", billed: bool = True) -> None:
         named = sub.id if billed else None
         self.tell(f"invoice.{kind}", {
-            "customer": sub.customer, "currency": "brl", "lines": {"data": list(lines)},
+            "customer": sub.customer, "currency": "brl", "lines": {"data": list(lines[:SHOWN])},
             "amount_paid": max(0, sum(line["amount"] for line in lines)),
             **({"subscription": named} if self.old_api else
                {"parent": {"subscription_details": {"subscription": named}} if named else None})})
@@ -157,7 +159,7 @@ class Life:
 
     async def apply(self, event) -> str:
         outcome = await apply_billing_event(
-            event, subscriptions=self.store, plans=PLANS, default_plan_id="starter")
+            event, subscriptions=self.store, plans=PLANS, default_plan_id="starter", gateway=self.gateway)
         return outcome.value
 
     async def compare(self) -> None:
@@ -211,6 +213,8 @@ class Life:
                 self.buy(self.rng.choice(tuple(PRICES)))
             return
         sub = mine[0]
+        if sub.status == "past_due":
+            return self.change(sub)                                 # buys on, with a bill still open
         if sub.status != "active":
             return
         what = self.rng.choice((self.change, self.change, self.leave, self.end, self.item_alone))
@@ -252,8 +256,16 @@ class Life:
         self.updated(sub)
         self.invoice(sub, *extra, self.line("subscription", 100, sub.until))
 
+    def settles(self, sub, until) -> None:
+        """The bill of one period is paid at last. What the subscription is follows its LATEST bill, so an
+        older one ends no debt, and takes nothing from what was bought since."""
+        if sub.status == "past_due" and until == sub.until:
+            return self.pays(sub)
+        if sub.status != "canceled":
+            self.invoice(sub, self.line("subscription", 100, until))
+
     def period_ends(self, sub) -> None:
-        if sub.status not in ("active", "trialing") or self.now < sub.until:
+        if sub.status not in ("active", "trialing", "past_due") or self.now < sub.until:
             return
         if sub.leaving:
             return self.end(sub)
@@ -261,11 +273,13 @@ class Life:
         sub.until = self.now + LENGTH.get(sub.plan, 30 * DAY)
         self.later(sub.until - self.now, self.period_ends, sub)
         if luck < 0.7:
-            return self.pays(sub, *(self.one_off() for _ in range(self.rng.randint(0, 3))))
+            return self.pays(sub, *(self.one_off() for _ in range(self.rng.choice((0, 0, 1, 3, SHOWN)))))
         sub.status = "paused" if trial and luck < 0.85 else "past_due"
         self.updated(sub)
         if sub.status == "past_due":
             self.invoice(sub, self.line("subscription", 100, sub.until), kind="payment_failed")
+            if self.rng.random() < 0.6:                             # soon, or after the next bill
+                return self.later(self.rng.choice((2, 5, 20, 33)) * DAY, self.settles, sub, sub.until)
         self.later(self.rng.randint(1, 6) * DAY, self.rng.choice((self.pays, self.end)), sub)
 
     def change(self, sub) -> None:
@@ -279,7 +293,7 @@ class Life:
         else:
             if self.rng.random() < 0.3:                             # a charge left from an earlier change
                 lines += [self.line("invoice", 90, before, True), self.line("invoice", -90, before, True)]
-            sub.until = self.now + LENGTH.get(sub.plan, 30 * DAY)
+            sub.until, sub.status = self.now + LENGTH.get(sub.plan, 30 * DAY), "active"
             lines.append(self.line("subscription", 100, sub.until))
             self.later(sub.until - self.now, self.period_ends, sub)
         self.updated(sub)

@@ -5,24 +5,29 @@ Three pieces, so the state logic is testable without any provider:
 
 * :class:`BillingEvent` — a webhook normalized to what the subscription needs;
 * :class:`BillingGateway` — the port a provider adapter implements
-  (:mod:`cogno_meter.stripe_gateway` is one): on the way in it only **verifies and parses**;
+  (:mod:`cogno_meter.stripe_gateway` is one): it **verifies and parses** a webhook, and **reads
+  back** what a subscription is now;
 * :func:`apply_billing_event` — applies the event to a
   :class:`~cogno_meter.subscriptions.SubscriptionStore`.
 
 Plan limits come from the caller's catalog (``{plan_id: Plan}``). No plan id is built in.
 
-The defaults are the safe reading of an event: about the stored subscription, in the order things
-happened, never a limit nobody chose. The two keywords that undo that are marked UNSAFE.
+The defaults are the safe reading of an event: about the stored subscription, for what the provider
+says NOW and not for what the event said, never a limit nobody chose. The two keywords that undo that
+are marked UNSAFE.
 """
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Any, Mapping, Optional, Protocol, runtime_checkable
 
 from cogno_meter.subscriptions import Subscription, SubscriptionStore, parse_instant
 from cogno_meter.types import Plan
+
+logger = logging.getLogger("cogno_meter.billing_events")
 
 # The event kinds a subscription reacts to (everything else → "ignored").
 EVENT_CHECKOUT_COMPLETED = "checkout_completed"
@@ -56,7 +61,8 @@ class BillingEvent:
     # When it happened, by the provider's clock (ISO), not when it was delivered. "" = not known.
     occurred_at: str = ""
     # When the adapter ASKED for the facts above, if it read them back instead of being sent them: a
-    # checkout names a subscription, and the plan is the one it has now. "" = as of ``occurred_at``.
+    # checkout names a subscription, and the plan is the one it has now. "" = as of ``occurred_at``, so
+    # an update is not believed: it is read back first.
     read_at: str = ""
     # False = the adapter cannot name the price, or could not read it back; ``plan_id`` is then a
     # stand-in, or blank, for a customer who has no plan. Where there is one, nothing replaces it.
@@ -74,6 +80,10 @@ class BillingGateway(Protocol):
     # The synchronous return path: confirm a checkout session directly with the provider.
     # EVENT_IGNORED unless nothing is owed on it and its subscription is live now.
     async def verify_checkout(self, session_id: str) -> BillingEvent: ...
+    # What the provider says about a subscription NOW, asked in this call and never remembered: a
+    # ``subscription_updated`` with this id, the status, the plan, the end of the period, and in
+    # ``read_at`` the time it ASKED. Raises when the provider does not answer.
+    async def read_subscription(self, subscription_id: str) -> BillingEvent: ...
 
 
 class BillingOutcome(str, Enum):
@@ -83,9 +93,9 @@ class BillingOutcome(str, Enum):
     :attr:`UNKNOWN_PLAN` included: there the row was written and somebody still has to act, so it
     must not pass for a success. Ask ``written`` to know whether the row changed.
 
-    Decide on the member, and on nothing else: ``UNKNOWN_PURCHASE``, ``UNKNOWN_PLAN`` and
-    ``UNKNOWN_CUSTOMER`` are the ones to answer the provider with an error for, because the same event
-    can be applied when it comes again.
+    Decide on the member, and on nothing else: ``NOT_READ_BACK``, ``UNKNOWN_PURCHASE``,
+    ``UNKNOWN_PLAN`` and ``UNKNOWN_CUSTOMER`` are the ones to answer the provider with an error for,
+    because the same event can be applied when it comes again.
     """
 
     #: The event is on the row. A checkout may have put ANOTHER subscription there: compare the ids.
@@ -98,6 +108,10 @@ class BillingOutcome(str, Enum):
     #: plan on the row is not what this payment bought, so the purchase takes neither its place nor its
     #: name, and what happens to the real subscription is still followed. A person has to look.
     UNKNOWN_PURCHASE = "unknown_purchase"
+    #: The provider could not be asked what the subscription is now, or gave no usable answer; or no
+    #: ``gateway`` was given. Nothing was written: on the event's word alone, a customer who paid can be
+    #: cut, and one who owes can be served.
+    NOT_READ_BACK = "not_read_back"
     #: Not an event a subscription reacts to.
     IGNORED = "ignored"
     #: Nobody on record matches it. An invoice can arrive before the checkout that creates the row.
@@ -128,6 +142,8 @@ _KINDS = frozenset({EVENT_CHECKOUT_COMPLETED, EVENT_INVOICE_PAID, EVENT_PAYMENT_
                     EVENT_SUBSCRIPTION_UPDATED, EVENT_SUBSCRIPTION_DELETED})
 #: The two kinds that describe the whole subscription, plan included. The others say one thing.
 _SNAPSHOTS = frozenset({EVENT_CHECKOUT_COMPLETED, EVENT_SUBSCRIPTION_UPDATED})
+#: What ``read_subscription`` may answer as a status.
+_STATUSES = frozenset({"active", "past_due", "canceled"})
 
 
 def _older(event_at: str, row_at: str) -> bool:
@@ -176,10 +192,50 @@ def _refusal(event: BillingEvent, current: Subscription) -> Optional[BillingOutc
     if current.status == "canceled" and (event.type != EVENT_CHECKOUT_COMPLETED
                                          or event.stripe_subscription_id):
         return BillingOutcome.SUBSCRIPTION_ENDED
+    if _is_hearsay(event):
+        return None                     # it is not what the row gets, so its age decides nothing
     when = event.read_at or event.occurred_at
     if _older(when, current.state_at) and (
             event.type not in _SNAPSHOTS or _older(when, current.terms_at)):
         return BillingOutcome.OLDER_EVENT
+    return None
+
+
+def _is_hearsay(event: BillingEvent) -> bool:
+    """Does the event say what a subscription WAS, or only a part of what it is?
+
+    An invoice says that it was paid, or not, and nothing of what else is owed or was bought since. An
+    update was true when it was sent. Neither can be put in order by its time alone: the subscription
+    has to be read back. An update with a ``read_at`` was."""
+    return event.type in (EVENT_INVOICE_PAID, EVENT_PAYMENT_FAILED) or (
+        event.type == EVENT_SUBSCRIPTION_UPDATED and parse_instant(event.read_at) is None)
+
+
+async def _read_back(event: BillingEvent, gateway: Optional[BillingGateway],
+                     state_at: str) -> Optional[BillingEvent]:
+    """What the provider says NOW about the event's subscription, or ``None``, with a WARNING, when
+    nobody can say. An answer older than the row (``state_at``) is somebody's memory of one."""
+    if gateway is None:
+        reason = "no_gateway"
+    else:
+        try:
+            now = await gateway.read_subscription(event.stripe_subscription_id)
+        except Exception as exc:        # noqa: BLE001 — by its class: the text is somebody else's
+            reason = type(exc).__name__
+        else:
+            if (not isinstance(now, BillingEvent) or now.type != EVENT_SUBSCRIPTION_UPDATED
+                    or _is_hearsay(now) or now.status not in _STATUSES
+                    or now.stripe_subscription_id != event.stripe_subscription_id):
+                reason = "unusable_answer"
+            elif _older(now.read_at, state_at):
+                reason = "older_answer"
+            else:
+                # An invoice's amount is the price of the period it pays for, and only of that one.
+                paid = (event.amount_charged if event.type == EVENT_INVOICE_PAID
+                        and event.expires_at and event.expires_at == now.expires_at else 0.0)
+                return replace(now, customer_id=event.customer_id or now.customer_id,
+                               amount_charged=paid or now.amount_charged)
+    logger.warning("event=billing_event_not_read_back kind=%s reason=%s", event.type, reason)
     return None
 
 
@@ -210,6 +266,7 @@ def _terms_of_unknown_plan(event: BillingEvent, current: Optional[Subscription],
 
 async def apply_billing_event(event: BillingEvent, *, subscriptions: SubscriptionStore,
                               plans: Mapping[str, Plan], default_plan_id: str,
+                              gateway: Optional[BillingGateway] = None,
                               accept_out_of_order: bool = False,
                               zero_limits_for_unknown_plan: bool = False) -> BillingOutcome:
     """Apply a normalized event to the customer's subscription.
@@ -220,26 +277,31 @@ async def apply_billing_event(event: BillingEvent, *, subscriptions: Subscriptio
     =====================  =====================================================================
     event                  effect
     =====================  =====================================================================
-    checkout completed,    a fresh row: the event's status (``active`` when a checkout carries
-    subscription updated   none), the catalog's limits for ``event.plan_id``, the amount really
-                           charged
-    invoice paid           active, the new period end, no pending cancellation
-    payment failed         ``past_due``
+    checkout completed     a fresh row: the event's status (``active`` when it carries none), the
+                           catalog's limits for ``event.plan_id``, the amount really charged
+    invoice paid,          the subscription is READ BACK through ``gateway``, and the row gets what
+    payment failed,        the provider says now: status, plan, period, pending cancellation. What the
+    subscription updated   event itself said is not used, except the amount of an invoice for the
+                           period the subscription is in
     subscription deleted   ``canceled``, on ``default_plan_id``
     =====================  =====================================================================
 
-    **Webhooks arrive late, twice and out of order**, so the event is compared with the row first:
+    **Webhooks arrive late, twice and out of order**, and an event does not say what happened after it:
+    an old invoice paid today says nothing of the year bought yesterday. So:
 
     * only a checkout puts another subscription on the row. Any other event about a subscription
       that is not the stored one, or that does not say which it is about, changes nothing; nor does
       any when the row is a courtesy, or a plan that never started, with no subscription;
     * a canceled subscription does not come back: only the checkout of a new one reactivates;
-    * an event older than the state on the row (``occurred_at``, or ``read_at`` when its facts were
-      read back later, against ``state_at``) does not change that state. An old update still brings
-      its plan when nothing newer named one: a plan change and the invoice it causes are two events,
-      and either can arrive first.
+    * any other event is only the news that something changed, whatever its age. The answer of
+      :meth:`BillingGateway.read_subscription` is what is written. When it raises, when it is not
+      usable (see the port), when it is older than the row, or with no ``gateway``, nothing is
+      written: the outcome is ``NOT_READ_BACK``, with a WARNING, and the event has to come again;
+    * a checkout, or an update that the adapter read back itself (``read_at``), is compared with the
+      row, ``state_at``: an older one does not change that state. An old update still brings its plan
+      when nothing newer named one.
 
-    An event or a row with no time cannot be compared and is applied; the other two rules hold.
+    An event or a row with no time cannot be compared and is applied; the other rules hold.
 
     **A plan nobody can name changes no terms** — one the catalog does not know, or an event with
     ``price_known=False``:
@@ -260,14 +322,15 @@ async def apply_billing_event(event: BillingEvent, *, subscriptions: Subscriptio
     ``default_plan_id`` is the plan of a customer who has none (the free tier, usually). It is
     required: only the caller's catalog knows its name.
 
-    One event at a time for each customer: this reads the row and then writes it, so two that run
-    together can undo each other.
+    One event at a time for each customer: this reads the row, asks the provider and then writes, so two
+    that run together can undo each other.
 
     Only the literal ``True`` arms either of these:
 
     ``accept_out_of_order``
-        **UNSAFE.** Every event is applied as it arrives, whatever subscription it is about and
-        however old it is, and an update that carries no status is recorded as active. A delayed
+        **UNSAFE.** Every event is applied as it arrives and nothing is read back, whatever
+        subscription it is about and however old it is: an invoice gives its own period, a failed
+        payment is ``past_due``, and an update that carries no status is recorded as active. A delayed
         invoice then reactivates a canceled customer, and the end of an old subscription cancels
         the one being paid for. For a caller that already orders and filters its events.
     ``zero_limits_for_unknown_plan``
@@ -289,7 +352,6 @@ async def apply_billing_event(event: BillingEvent, *, subscriptions: Subscriptio
         return BillingOutcome.UNKNOWN_CUSTOMER
 
     in_order = accept_out_of_order is not True
-    when = (event.read_at or event.occurred_at) if in_order else ""
     kept = current                  # what a silent event leaves as it was
     if in_order and current is not None:
         refusal = _refusal(event, current)
@@ -297,6 +359,14 @@ async def apply_billing_event(event: BillingEvent, *, subscriptions: Subscriptio
             return refusal
         if _is_purchase(event, current):
             kept = None             # the previous subscription's period is not the new one's
+    if in_order and _is_hearsay(event):
+        if not event.stripe_subscription_id:
+            return BillingOutcome.OTHER_SUBSCRIPTION        # an invoice for a one-off sale, usually
+        now = await _read_back(event, gateway, current.state_at if current is not None else "")
+        if now is None:
+            return BillingOutcome.NOT_READ_BACK
+        event = now
+    when = (event.read_at or event.occurred_at) if in_order else ""
     known_since = kept if in_order else None
     # the row, when it already holds news from after this event
     newer = known_since if known_since and _older(when, known_since.state_at) else None

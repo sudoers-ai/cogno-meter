@@ -14,8 +14,9 @@ It talks to Stripe and normalizes what comes back into a
   payload, so a failed call raises :class:`PaymentProviderError` with the SDK's error class and
   code, and nothing else travels with it.
 * **Nothing is taken for granted.** A checkout gives a plan when it sold a subscription, nothing is
-  owed on it, and that subscription is live at Stripe; an update records the status Stripe says. The
-  two keywords that undo that are marked UNSAFE in :class:`StripeBillingGateway`.
+  owed on it, and that subscription is live at Stripe. Every other event is only the reason to ask:
+  :meth:`StripeBillingGateway.read_subscription` is what the row gets. The two keywords that undo that
+  are marked UNSAFE in :class:`StripeBillingGateway`.
 * **No event is lost in silence.** One that has to come again is raised, and logged first.
 * **Two-decimal currencies only.** Amounts are converted between major and minor units at 100:1, so
   one whose smallest unit is not a hundredth (:data:`MINOR_UNIT_DIGITS`) is refused: charged like
@@ -240,7 +241,8 @@ class StripeBillingGateway:
         ``False`` is **UNSAFE.** The subscription's status is then not read: every update is
         recorded as ``active``, a past-due or canceled one included, and a paid checkout counts
         without asking whether its subscription is live. Nor is the period of a webhook read from
-        the subscription's item, where newer API versions put it.
+        the subscription's item, where newer API versions put it. What :meth:`read_subscription` answers
+        is always what Stripe says.
     """
 
     def __init__(self, *, api_key: Setting, webhook_secret: str, price_map: Mapping[str, str],
@@ -309,6 +311,7 @@ class StripeBillingGateway:
         ``trialing``). The caller must still compare ``event.tenant_id`` with who is asking: a
         session id is not a credential."""
         stripe = self._sdk()
+        asked = self._just_now()
         session = _ask("verify_checkout", stripe.checkout.Session.retrieve, session_id)
         payment = _field(session, "payment_status")
         refusal = _gives_no_plan(session, payment)
@@ -330,9 +333,33 @@ class StripeBillingGateway:
             stripe_subscription_id=_field(session, "subscription"),
             plan_id=self._plan_for(price_id), status="active",
             expires_at=self._period_end(sub),
+            cancel_at_period_end=bool(_field(sub, "cancel_at_period_end")),
             amount_charged=amount,
-            occurred_at=self._just_now(),
+            occurred_at=asked,
             price_known=price_id in self._plan_by_price)
+
+    async def read_subscription(self, subscription_id: str) -> BillingEvent:
+        """What Stripe says about a subscription NOW, whatever a webhook said.
+
+        ``read_at`` is when it was ASKED: a change made while Stripe answers is not in the answer. A price
+        outside ``price_map`` names no plan (``price_known=False``). :class:`PaymentProviderError` when
+        Stripe does not answer, logged first."""
+        stripe = self._sdk()
+        asked = self._just_now()
+        try:
+            sub = _ask("read_subscription", stripe.Subscription.retrieve, subscription_id)
+        except PaymentProviderError as exc:
+            logger.warning("event=stripe_subscription_unread error=%s code=%s", exc.error, exc.code)
+            raise
+        price = self._price(sub)
+        plan_id = self._plan_by_price.get(_field(price, "id"), "")
+        return BillingEvent(
+            type=EVENT_SUBSCRIPTION_UPDATED, customer_id=_field(sub, "customer") or "",
+            stripe_subscription_id=subscription_id, plan_id=plan_id,
+            status=_status_word(_field(sub, "status")), expires_at=self._period_end(sub),
+            cancel_at_period_end=bool(_field(sub, "cancel_at_period_end")),
+            amount_charged=_amount(_field(price, "unit_amount"), _field(price, "currency")),
+            read_at=asked, price_known=bool(plan_id))
 
     def _must_be_live(self, payment: Any) -> bool:
         """Does this checkout count only while its subscription is live? One that took no money
@@ -503,6 +530,7 @@ class StripeBillingGateway:
             refusal = _gives_no_plan(session, payment)
             if refusal:
                 return self._ignored_checkout(refusal)
+        asked = self._just_now()
         sub = self._read_back(sub_id, stripe, payment)
         status, expires_at = "active", ""
         if sub is not None and self._must_be_live(payment):
@@ -517,13 +545,14 @@ class StripeBillingGateway:
             type=EVENT_CHECKOUT_COMPLETED, tenant_id=session.get("client_reference_id") or "",
             customer_id=customer, stripe_subscription_id=sub_id,
             plan_id=self._plan_for(price_id), status=status, expires_at=expires_at,
+            cancel_at_period_end=bool(_field(sub, "cancel_at_period_end")),
             # the session's charged total, net of any discount
             amount_charged=_amount(session.get("amount_total"), session.get("currency")),
-            occurred_at=at, read_at=self._just_now() if sub is not None else "",
+            occurred_at=at, read_at=asked if sub is not None else "",
             price_known=price_id in self._plan_by_price)
 
     def _just_now(self) -> str:
-        """For what is read live: as of now, in whole seconds like the provider's own events."""
+        """For what is read live: taken BEFORE asking, in whole seconds like the provider's events."""
         return self._now().replace(microsecond=0).isoformat()
 
     @staticmethod

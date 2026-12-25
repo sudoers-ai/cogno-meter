@@ -45,14 +45,14 @@ class Subscription:
     # payment is a paid conversion, and the grant ends there.
     granted_by: str = ""              # who granted it; "" = not a grant
     granted_at: str = ""              # ISO timestamp of the grant; "" = not a grant
-    # When the facts on this row HAPPENED, by the provider's clock — not when they were written.
-    # Webhooks arrive late, twice and out of order, and only these tell an old one from news:
-    # ``billing_events.apply_billing_event`` writes them and compares every event with them. A
-    # durable store must keep all three. Three and not one, because an event can be old about the
-    # state and still be the only one that carries a plan change.
+    # As of when the facts on this row were true: when they happened, or when the provider was asked —
+    # not when they were written. Webhooks arrive late, twice and out of order, and only these tell old
+    # facts from news: ``billing_events.apply_billing_event`` writes them and compares with them what it
+    # was told or read. A durable store must keep all three. Three and not one, because facts can be old
+    # about the state and still be the only ones that name the plan.
     bought_at: str = ""               # the newest checkout whose plan could be named
-    terms_at: str = ""                # the newest event that said which plan this is
-    state_at: str = ""                # the newest event of any kind; "" = not known
+    terms_at: str = ""                # the newest facts that said which plan this is
+    state_at: str = ""                # the newest facts of any kind; "" = not known
 
 
 @runtime_checkable

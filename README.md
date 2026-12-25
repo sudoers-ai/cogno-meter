@@ -77,14 +77,15 @@ effective_status(sub)                                # what to SHOW: "expired" o
 your catalog knows its name. A `BillingGateway` adapter turns a provider's webhook into the
 `BillingEvent`; `apply_billing_event` knows no provider, so the state logic is testable without one.
 
-Webhooks arrive late, twice and out of order, so every event is compared with the row first: one about
-another subscription changes nothing, one older than what the row knows does not overwrite it, and only
-a new checkout brings a canceled customer back. The answer is a `BillingOutcome`, true for an event
-applied whole and for nothing else. A plan nobody can name never replaces the one the customer has: a
-change to one is an `UNKNOWN_PLAN`, and a purchase of one is an `UNKNOWN_PURCHASE`, written nowhere.
-Answer both with an error, and tell a person. Persist the row's `bought_at`, `terms_at` and
-`state_at`, and apply one event at a time for each customer; both are explained in
-[`docs/HOST_INTEGRATION.md`](docs/HOST_INTEGRATION.md).
+Webhooks arrive late, twice and out of order, so none is taken at its word. A paid or a failed invoice and
+an update are only the news that something changed: the engine asks the adapter what the subscription is
+**now** (`gateway=`, `read_subscription`) and writes that, or writes nothing and says `NOT_READ_BACK`. An
+event about another subscription changes nothing, and only a new checkout brings a canceled customer back.
+The answer is a `BillingOutcome`, true for an event applied whole and for nothing else. A plan nobody can
+name never replaces the one the customer has: a change to one is an `UNKNOWN_PLAN`, and a purchase of one
+is an `UNKNOWN_PURCHASE`, written nowhere. Answer all three with an error, and tell a person about the
+last two. Persist the row's `bought_at`, `terms_at` and `state_at`, and apply one event at a time for each
+customer; both are explained in [`docs/HOST_INTEGRATION.md`](docs/HOST_INTEGRATION.md).
 
 ## The payment gateway
 
@@ -102,14 +103,14 @@ gateway = StripeBillingGateway(
     billing_page="https://app.example.com/billing",
 )
 url = await gateway.create_checkout("acme", "team")
-event = await gateway.verify_and_parse(body, signature)         # → apply_billing_event
+event = await gateway.verify_and_parse(body, signature)         # → apply_billing_event(…, gateway=gateway)
 ```
 
-Every setting is required: the library reads no environment variable and ships no key, price, plan
-or address. A plan is given by a checkout that sold a subscription, once nothing is owed on it — paid
-at once, paid days later by bank slip, or free for a trial — and while the subscription is live. An
-update records the status the provider reports, and an invoice pays up to the latest period among the
-subscription's own lines. The keywords that undo any of that are marked **UNSAFE** where they are documented.
+Every setting is required: the library reads no environment variable and ships no key, price, plan or
+address. A plan is given by a checkout that sold a subscription, once nothing is owed on it — paid at
+once, paid days later by bank slip, or free for a trial — and while the subscription is live. From there
+on the status, the plan and the period are the ones the provider answers when it is asked. The keywords
+that undo any of that are marked **UNSAFE** where they are documented.
 
 A failed call raises `PaymentProviderError` carrying the SDK's error **class and code** and never its
 text, which can hold a customer's data; `IdempotencyError` is the one refusal that must not be retried.

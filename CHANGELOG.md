@@ -7,10 +7,14 @@
 - **Subscriptions** (`cogno_meter.subscriptions`, `cogno_meter.billing_events`): the row, the store
   port, one definition of "live" (status AND period), and `apply_billing_event`. The charter widens:
   the library owns the subscription's shape and rules; `default_plan_id` is required.
-  - An event is compared with the row before it is applied. One about another subscription neither
-    cancels nor reactivates, an older one does not overwrite a newer state, and only a new checkout
-    brings a canceled customer back. The row keeps three times for it (`bought_at`, `terms_at`,
-    `state_at`), which a durable store must persist.
+  - The order of webhooks is not trusted. An invoice, paid or failed, and an update are only the news that
+    something changed: `apply_billing_event` asks `BillingGateway.read_subscription` what the subscription
+    is now and writes that. An old bill paid late neither shortens nor cuts what was bought since, and
+    paying the older of two bills gives nothing. With no `gateway=`, or no usable answer, nothing is
+    written: `NOT_READ_BACK`, a WARNING (`billing_event_not_read_back`), and the host answers with an error.
+  - An event about another subscription neither cancels nor reactivates, older facts do not overwrite a
+    newer state, and only a new checkout brings a canceled customer back. The row keeps three times for it
+    (`bought_at`, `terms_at`, `state_at`), which a durable store must persist.
   - The answer is a `BillingOutcome`, true for `APPLIED` alone. A plan nobody can name — not in the
     catalog, or at a price the gateway could not name or read — never replaces the one the customer has:
     a change to one is an `UNKNOWN_PLAN`, and a purchase of one is an `UNKNOWN_PURCHASE`, which writes
@@ -29,9 +33,10 @@
     later (a bank slip) gives it then; a free trial and a discount of the whole price give it at once.
   - A webhook the provider has to send again raises, and is logged first (`stripe_webhook_refused`): a bad
     signature, a subscription that cannot be read, a payment that cleared before its subscription changed.
-  - An update records the status the provider reports. An invoice pays up to the latest period end among
-    the subscription's own lines, when that is in the future; an item somebody added pays for no time, and
-    neither does a credit.
+  - `read_subscription` answers the subscription's status, plan, period and pending cancellation as Stripe
+    has them now, stamped with the time it asked. An invoice too long for its webhook changes nothing.
+  - An invoice's event carries the latest period end among the subscription's own lines, when that is in
+    the future; an item somebody added pays for no time, and neither does a credit.
   - Currencies whose smallest unit is not one hundredth are refused (`MINOR_UNIT_DIGITS`).
   - `accept_unpaid_checkout=True` and `trust_event_status=False` undo the checks and are marked UNSAFE.
 

@@ -1,7 +1,9 @@
-"""What a payment provider's event does to a subscription. No provider here: events are made by hand."""
+"""What a payment provider's event does to a subscription. No real provider here: the events are made by
+hand, and :class:`Agrees` is asked what is true now."""
 
 from __future__ import annotations
 
+import logging
 from dataclasses import replace
 
 import pytest
@@ -51,12 +53,27 @@ def ended(row, day):
     return replace(row, status="canceled", plan_id="starter", state_at=at(day))
 
 
+class Agrees:
+    """A provider that, asked about the event's subscription, says what the event said, as of its day."""
+
+    def __init__(self, event):
+        self.event, self.asked = event, []
+
+    async def read_subscription(self, subscription_id):
+        self.asked.append(subscription_id)
+        event, status = self.event, {EVENT_INVOICE_PAID: "active", EVENT_PAYMENT_FAILED: "past_due"}
+        return replace(event, type=EVENT_SUBSCRIPTION_UPDATED, tenant_id="",
+                       status=event.status or status.get(event.type, "active"),
+                       plan_id=event.plan_id or ("gold" if event.type in status else ""),
+                       occurred_at="", read_at=event.occurred_at or at(28))
+
+
 async def apply(event, current=None, plans=PLANS, **options):
     """``(the outcome, the row afterwards)``. A tuple of events is applied in the order given."""
     store = InMemorySubscriptionStore({current.tenant_id: current} if current else None)
     for one in event if isinstance(event, tuple) else (event,):
-        outcome = await apply_billing_event(one, subscriptions=store, plans=plans,
-                                            default_plan_id="starter", **options)
+        outcome = await apply_billing_event(one, subscriptions=store, plans=plans, default_plan_id="starter",
+                                            **{"gateway": Agrees(one), **options})
     return outcome, await store.get("acme")
 
 
@@ -146,10 +163,8 @@ async def test_an_update_naming_a_tenant_with_no_row_grants_nothing():
 
 @pytest.mark.asyncio
 async def test_a_paid_invoice_extends_the_period_and_ends_the_cancellation():
-    lapsed = Subscription("acme", "gold", status="past_due", price_brl=30.0, expires_at="2030-01-01",
-                          cancel_at_period_end=True, stripe_customer_id="cus_1")
-    _, row = await apply(BillingEvent(EVENT_INVOICE_PAID, customer_id="cus_1",
-                                      expires_at="2030-02-01", amount_charged=28.0), lapsed)
+    lapsed = replace(CURRENT, status="past_due")
+    _, row = await apply(said(EVENT_INVOICE_PAID, expires_at="2030-02-01", amount_charged=28.0), lapsed)
     assert (row.status, row.expires_at, row.cancel_at_period_end) == ("active", "2030-02-01", False)
     assert row.price_brl == 28.0
 
@@ -185,8 +200,8 @@ def test_only_an_event_applied_whole_is_true():
     assert [outcome for outcome in BillingOutcome if outcome.ok] == [APPLIED]
     assert [outcome for outcome in BillingOutcome if outcome.written] == [APPLIED, UNKNOWN]
     assert {outcome.value for outcome in BillingOutcome} == {
-        "applied", "unknown_plan", "unknown_purchase", "ignored", "unknown_customer", "other_subscription",
-        "older_event", "subscription_ended"}
+        "applied", "unknown_plan", "unknown_purchase", "not_read_back", "ignored", "unknown_customer",
+        "other_subscription", "older_event", "subscription_ended"}
 
 
 @pytest.mark.asyncio
@@ -376,12 +391,12 @@ async def test_a_subscription_that_ended_does_not_come_back_over_such_a_purchase
 
 @pytest.mark.asyncio
 async def test_an_update_nobody_can_name_does_not_say_which_plan_it_is():
-    """So a named one from just before it, delivered after it, still brings its plan."""
-    odd = said(EVENT_SUBSCRIPTION_UPDATED, 5, status="active", price_known=False)
-    named = said(EVENT_SUBSCRIPTION_UPDATED, 4, status="active", plan_id="silver")
+    """So a named one read just before it, applied after it, still brings its plan."""
+    odd = said(EVENT_SUBSCRIPTION_UPDATED, read_at=at(5), status="active", price_known=False)
+    named = said(EVENT_SUBSCRIPTION_UPDATED, read_at=at(4), status="active", plan_id="silver")
     outcome, row = await apply((odd, named), ROW)
     assert outcome is APPLIED and (row.plan_id, row.terms_at, row.state_at) == ("silver", at(4), at(5))
-    outcome, after = await apply(replace(odd, occurred_at=at(4)), replace(row, terms_at=at(3)))
+    outcome, after = await apply(replace(odd, read_at=at(4)), replace(row, terms_at=at(3)))
     assert outcome is UNKNOWN and after == replace(row, terms_at=at(3))
 
 
@@ -389,14 +404,15 @@ async def test_an_update_nobody_can_name_does_not_say_which_plan_it_is():
 @pytest.mark.parametrize("event", [
     BillingEvent(EVENT_CHECKOUT_COMPLETED, tenant_id="acme", plan_id="platinum"),
     BillingEvent(EVENT_CHECKOUT_COMPLETED, tenant_id="acme", plan_id="gold", price_known=False),
-    BillingEvent(EVENT_SUBSCRIPTION_UPDATED, tenant_id="acme")], ids=["name", "price", "blank"])
+    said(EVENT_SUBSCRIPTION_UPDATED, tenant_id="acme")], ids=["name", "price", "blank"])
 async def test_a_limit_is_never_made_up(event):
     """A limit of zero is "no limit". With no catalog, no terms and no default there is no number to
     write, so nothing is written and the caller hears it."""
     store = InMemorySubscriptionStore()
     with pytest.raises(ValueError, match=r"^the catalog has no plan 'starter' \(default_plan_id\), and "
                        "there are no other limits for a customer whose plan is unknown$"):
-        await apply_billing_event(event, subscriptions=store, plans={}, default_plan_id="starter")
+        await apply_billing_event(event, subscriptions=store, plans={}, default_plan_id="starter",
+                                  gateway=Agrees(event))
     assert await store.get("acme") is None
 
 
@@ -442,13 +458,11 @@ async def test_the_row_remembers_when_its_facts_happened():
     _, row = await apply(BOUGHT)
     assert row == ROW
     _, row = await apply(said(EVENT_PAYMENT_FAILED, 5), ROW)
-    assert (row.bought_at, row.terms_at, row.state_at) == (at(1), at(1), at(5))
+    assert (row.bought_at, row.terms_at, row.state_at) == (at(1), at(5), at(5))
     _, row = await apply(said(EVENT_SUBSCRIPTION_UPDATED, 6, plan_id="silver"), row)
     assert (row.bought_at, row.terms_at, row.state_at) == (at(1), at(6), at(6))
-    _, row = await apply(said(EVENT_INVOICE_PAID, None), row)       # an event with no time
-    assert (row.status, row.state_at) == ("active", at(6))
-    _, row = await apply(said(EVENT_SUBSCRIPTION_UPDATED, None, plan_id="gold"), row)
-    assert (row.bought_at, row.terms_at, row.state_at) == (at(1), at(6), at(6))
+    _, row = await apply(replace(BOUGHT, occurred_at=""), row)      # an event with no time
+    assert (row.plan_id, row.bought_at, row.terms_at, row.state_at) == ("gold", at(1), at(6), at(6))
 
 
 @pytest.mark.asyncio
@@ -545,7 +559,7 @@ async def test_facts_read_back_are_as_of_when_they_were_read():
     read_late = replace(BOUGHT, plan_id="silver", read_at=at(6))
     _, row = await apply(read_late)
     assert (row.plan_id, row.bought_at, row.terms_at, row.state_at) == ("silver", at(1), at(6), at(6))
-    between = said(EVENT_SUBSCRIPTION_UPDATED, 4, plan_id="gold", status="active")
+    between = said(EVENT_SUBSCRIPTION_UPDATED, read_at=at(4), plan_id="gold", status="active")
     assert await apply(between, row) == (BillingOutcome.OLDER_EVENT, row)
     # told again later still, it is news about the subscription and not another purchase
     owing = replace(ROW, status="past_due", terms_at=at(3), state_at=at(3))
@@ -566,41 +580,40 @@ async def test_a_checkout_told_again_later_does_not_move_the_purchase():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("late,state", [
-    ((EVENT_PAYMENT_FAILED, {}), "active"), ((EVENT_INVOICE_PAID, {}), "past_due"),
-    ((EVENT_SUBSCRIPTION_UPDATED, {"status": "active", "plan_id": "silver"}), "past_due"),
-    ((EVENT_CHECKOUT_COMPLETED, {"plan_id": "silver"}), "past_due")])
-async def test_an_older_event_does_not_overwrite_a_newer_state(late, state):
-    row = replace(ROW, status=state, terms_at=at(5), state_at=at(5))
-    kind, fields = late
-    assert await apply(said(kind, 4, **fields), row) == (BillingOutcome.OLDER_EVENT, row)
-    outcome, _ = await apply(said(kind, 5, **fields), row)          # the same second is not older
+@pytest.mark.parametrize("kind,when", [(EVENT_SUBSCRIPTION_UPDATED, "read_at"),
+                                       (EVENT_CHECKOUT_COMPLETED, "read_at"),
+                                       (EVENT_CHECKOUT_COMPLETED, "occurred_at")])
+async def test_older_facts_do_not_overwrite_a_newer_state(kind, when):
+    row = replace(ROW, status="past_due", terms_at=at(5), state_at=at(5))
+    facts = said(kind, status="active", plan_id="silver")
+    assert await apply(replace(facts, **{when: at(4)}), row) == (BillingOutcome.OLDER_EVENT, row)
+    outcome, _ = await apply(replace(facts, **{when: at(5)}), row)  # the same second is not older
     assert outcome == APPLIED
 
 
 @pytest.mark.asyncio
 async def test_the_time_is_compared_as_time_and_not_as_text():
     row = replace(ROW, state_at="2030-01-05T10:00:00+00:00", terms_at="2030-01-05T10:00:00+00:00")
-    newer = replace(said(EVENT_PAYMENT_FAILED), occurred_at="2030-01-05T09:00:00-03:00")
-    older = replace(said(EVENT_PAYMENT_FAILED), occurred_at="2030-01-05T12:00:00+03:00")
-    assert (await apply(newer, row))[0] == APPLIED
-    assert (await apply(older, row))[0] == BillingOutcome.OLDER_EVENT
+    assert (await apply(replace(BOUGHT, read_at="2030-01-05T09:00:00-03:00"), row))[0] == APPLIED
+    assert (await apply(replace(BOUGHT, read_at="2030-01-05T12:00:00+03:00"), row))[0] == (
+        BillingOutcome.OLDER_EVENT)
 
 
 @pytest.mark.asyncio
-async def test_a_plan_change_is_not_lost_when_its_invoice_arrives_first():
-    """One action, two events: dropping the older whole would lose the plan for good."""
-    change = said(EVENT_SUBSCRIPTION_UPDATED, 4, plan_id="silver", status="past_due",
+async def test_a_plan_is_not_lost_when_what_was_read_after_it_could_not_name_one():
+    """Its plan is news; everything else in it is old, and stays as the newer one left it."""
+    change = said(EVENT_SUBSCRIPTION_UPDATED, read_at=at(4), plan_id="silver", status="past_due",
                   expires_at="2030-01-20", amount_charged=10.0)
-    invoice = said(EVENT_INVOICE_PAID, 5, expires_at="2030-03-01", amount_charged=4.0)
-    outcome, row = await apply((invoice, change), ROW)
+    unnamed = said(EVENT_SUBSCRIPTION_UPDATED, read_at=at(5), price_known=False, status="active",
+                   expires_at="2030-03-01", amount_charged=4.0)
+    outcome, row = await apply((unnamed, change), ROW)
     assert outcome == APPLIED
     assert (row.plan_id, row.name, row.monthly_token_limit, row.overage_price) == (
         "silver", "Silver, monthly", 500, 0.7)
     assert (row.status, row.expires_at, row.price_brl) == ("active", "2030-03-01", 4.0)
     assert (row.terms_at, row.state_at) == (at(4), at(5))
     # and an even older one does not undo it
-    older = said(EVENT_SUBSCRIPTION_UPDATED, 3, plan_id="gold")
+    older = said(EVENT_SUBSCRIPTION_UPDATED, read_at=at(3), plan_id="gold")
     assert await apply(older, row) == (BillingOutcome.OLDER_EVENT, row)
 
 
@@ -615,18 +628,122 @@ async def test_the_end_of_the_stored_subscription_counts_however_late_it_is():
 async def test_an_update_writes_its_status_and_a_silent_one_keeps_the_stored():
     owing = replace(ROW, status="past_due")
     for said_status, stored in (("active", "active"), ("canceled", "canceled"), ("", "past_due")):
-        _, row = await apply(said(EVENT_SUBSCRIPTION_UPDATED, 5, plan_id="gold",
+        _, row = await apply(said(EVENT_SUBSCRIPTION_UPDATED, read_at=at(5), plan_id="gold",
                                   status=said_status), owing)
         assert row.status == stored
 
 
+# ── an event is the news that something changed; what it changed to is asked ───────────────
+
+HEARSAY = [EVENT_INVOICE_PAID, EVENT_PAYMENT_FAILED, EVENT_SUBSCRIPTION_UPDATED]
+
+
+class Says:
+    """A provider with one answer, whatever the event said."""
+
+    def __init__(self, answer):
+        self.answer, self.asked = answer, []
+
+    async def read_subscription(self, subscription_id):
+        self.asked.append(subscription_id)
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        return self.answer
+
+
+TRUTH = BillingEvent(EVENT_SUBSCRIPTION_UPDATED, customer_id="cus_1", stripe_subscription_id="sub_1",
+                     plan_id="silver", status="active", expires_at="2031-02-01T00:00:00+00:00",
+                     cancel_at_period_end=True, amount_charged=9.0, read_at=at(20))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", HEARSAY)
+@pytest.mark.parametrize("day", [1, 9, None])
+@pytest.mark.parametrize("truth", [TRUTH, replace(TRUTH, status="past_due"), replace(TRUTH, status="canceled")],
+                         ids=lambda truth: truth.status)
+async def test_the_row_gets_what_the_provider_says_now(kind, day, truth):
+    """Not what the event says, whatever its age: every fact in it is a wrong one here."""
+    event = said(kind, day, plan_id="gold", status="active", expires_at="2030-01-09", amount_charged=77.0)
+    provider = Says(truth)
+    outcome, row = await apply(event, replace(ROW, state_at=at(5)), gateway=provider)
+    assert outcome is APPLIED and provider.asked == ["sub_1"]
+    assert row == replace(ROW, plan_id="silver", name="Silver, monthly", monthly_token_limit=500,
+                          overage_price=0.7, price_brl=9.0, status=truth.status,
+                          expires_at=truth.expires_at, cancel_at_period_end=True,
+                          terms_at=at(20), state_at=at(20))
+    if truth.status != "canceled":                                  # and told twice it changes nothing
+        assert await apply(event, row, gateway=provider) == (APPLIED, row)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", HEARSAY)
+@pytest.mark.parametrize("answer,reason", [
+    (None, "no_gateway"), (Says(ConnectionError("somebody else's text")), "ConnectionError"),
+    (Says(None), "unusable_answer"), (Says(replace(TRUTH, type=EVENT_INVOICE_PAID)), "unusable_answer"),
+    (Says(replace(TRUTH, type=EVENT_CHECKOUT_COMPLETED)), "unusable_answer"),
+    (Says(replace(TRUTH, stripe_subscription_id="sub_2")), "unusable_answer"),
+    (Says(replace(TRUTH, status="")), "unusable_answer"),
+    (Says(replace(TRUTH, status="trialing")), "unusable_answer"),
+    (Says(replace(TRUTH, read_at="")), "unusable_answer"),
+    (Says(replace(TRUTH, read_at="just now")), "unusable_answer"),
+    (Says(replace(TRUTH, read_at=at(4))), "older_answer")])
+async def test_without_an_answer_nobody_is_cut_and_nobody_is_served(caplog, kind, answer, reason):
+    """The event comes again, and somebody can see it wait."""
+    for status in ("active", "past_due"):
+        caplog.clear()
+        row = replace(ROW, status=status, state_at=at(5))
+        event = said(kind, 9, status="active", plan_id="silver", expires_at="2031-01-01")
+        assert await apply(event, row, gateway=answer) == (BillingOutcome.NOT_READ_BACK, row)
+        assert [(r.levelno, r.getMessage(), r.exc_info) for r in caplog.records] == [
+            (logging.WARNING, f"event=billing_event_not_read_back kind={kind} reason={reason}", None)]
+
+
+@pytest.mark.asyncio
+async def test_the_provider_is_asked_only_about_what_can_change_the_row():
+    provider = Says(TRUTH)
+    for event, row, outcome in [
+            (said(EVENT_INVOICE_PAID, 9, stripe_subscription_id="sub_2"), ROW, "other_subscription"),
+            (said(EVENT_INVOICE_PAID, 9, stripe_subscription_id=""), NAMELESS, "other_subscription"),
+            (said(EVENT_PAYMENT_FAILED, 9, customer_id="cus_9"), ROW, "unknown_customer"),
+            (said(EVENT_SUBSCRIPTION_UPDATED, 9), ended(ROW, 3), "subscription_ended")]:
+        assert await apply(event, row, gateway=provider) == (outcome, row)
+    for event in (BOUGHT, said(EVENT_SUBSCRIPTION_DELETED, 9),
+                  said(EVENT_SUBSCRIPTION_UPDATED, plan_id="gold", read_at=at(9))):    # the adapter asked
+        assert (await apply(event, ROW, gateway=provider))[0] is APPLIED
+    assert provider.asked == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind,pays_until,price", [
+    (EVENT_INVOICE_PAID, TRUTH.expires_at, 77.0),                   # this period's, a discount included
+    (EVENT_INVOICE_PAID, "2030-03-01T00:00:00+00:00", 9.0), (EVENT_INVOICE_PAID, "", 9.0),
+    (EVENT_PAYMENT_FAILED, TRUTH.expires_at, 9.0), (EVENT_SUBSCRIPTION_UPDATED, TRUTH.expires_at, 9.0)])
+async def test_an_invoices_amount_is_the_price_of_its_own_period(kind, pays_until, price):
+    event = said(kind, 9, expires_at=pays_until, amount_charged=77.0)
+    _, row = await apply(event, ROW, gateway=Says(TRUTH))
+    assert row.price_brl == price
+
+
+@pytest.mark.asyncio
+async def test_an_update_naming_a_tenant_with_no_row_is_read_back_too():
+    named = said(EVENT_SUBSCRIPTION_UPDATED, 2, tenant_id="acme", plan_id="gold", status="active")
+    assert await apply(named, gateway=None) == (BillingOutcome.NOT_READ_BACK, None)
+    _, row = await apply(named, gateway=Says(replace(TRUTH, customer_id="", status="past_due")))
+    assert (row.status, row.plan_id, row.stripe_customer_id) == ("past_due", "silver", "cus_1")
+    _, row = await apply(replace(named, customer_id=""), gateway=Says(replace(TRUTH, customer_id="cus_7")))
+    assert row.stripe_customer_id == "cus_7"
+
+
 @pytest.mark.asyncio
 async def test_the_unsafe_option_applies_whatever_arrives():
-    """What it costs, written down: each of these is a wrong row."""
+    """What it costs, written down: each of these is a wrong row, and nobody was asked."""
     canceled = ended(ROW, 3)
-    late = said(EVENT_INVOICE_PAID, 2)
-    outcome, row = await apply(late, canceled, accept_out_of_order=True)
-    assert outcome == APPLIED and row.status == "active"            # reactivated
+    late, provider = said(EVENT_INVOICE_PAID, 2, expires_at="2030-01-09", amount_charged=4.0), Says(TRUTH)
+    outcome, row = await apply(late, canceled, accept_out_of_order=True, gateway=provider)
+    assert outcome == APPLIED and (row.status, row.expires_at, row.price_brl) == (
+        "active", "2030-01-09", 4.0)                                # reactivated
+    _, row = await apply(said(EVENT_PAYMENT_FAILED, 2), ROW, accept_out_of_order=True, gateway=provider)
+    assert row.status == "past_due" and provider.asked == []        # and cut, whatever was paid since
     other = said(EVENT_SUBSCRIPTION_DELETED, 2, stripe_subscription_id="sub_old")
     _, row = await apply(other, ROW, accept_out_of_order=True)
     assert row.status == "canceled"                                 # the wrong one canceled

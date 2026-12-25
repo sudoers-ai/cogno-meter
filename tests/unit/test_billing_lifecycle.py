@@ -2,7 +2,9 @@
 plan the customer is really on and the day it is paid through.
 
 Everything runs under the default options. Days are counted from an invented first day, a month is
-thirty of them, and the clock stands at the day of the event. The SDK is a scripted module.
+thirty of them, and the clock stands at the day of the event. The SDK is a scripted module: asked about
+a subscription, it says what the events that already HAPPENED made of it (:func:`happens`), so a late one
+changes nothing there.
 """
 
 from __future__ import annotations
@@ -30,7 +32,7 @@ PRICES = {"silver": "price_s", "gold": "price_g", "gold_year": "price_y"}
 
 APPLIED, IGNORED = BillingOutcome.APPLIED, BillingOutcome.IGNORED
 NOBODY, ANOTHER = BillingOutcome.UNKNOWN_CUSTOMER, BillingOutcome.OTHER_SUBSCRIPTION
-OLDER, ENDED = BillingOutcome.OLDER_EVENT, BillingOutcome.SUBSCRIPTION_ENDED
+ENDED = BillingOutcome.SUBSCRIPTION_ENDED
 UNKNOWN, UNSOLD = BillingOutcome.UNKNOWN_PLAN, BillingOutcome.UNKNOWN_PURCHASE
 RAISED = "raised, so the provider sends it again"
 
@@ -83,9 +85,30 @@ def of(customer, event):
     return kind, {**obj, "customer": customer}, readable
 
 
+def already(event, is_now):
+    """An event of a change whose other events are still on their way: the provider knows it whole."""
+    return *event[:2], is_now[1]
+
+
 def late(day, event):
     """An event that happened on ``day`` and is delivered on the day of its row."""
     return (*event, day)
+
+
+def happens(truth, kind, obj, readable):
+    """What an event, on the day it happens, makes of the subscription it is about."""
+    if readable is not None:
+        truth[readable["id"]] = readable
+    elif kind.startswith("customer.subscription."):
+        truth[obj["id"]] = obj
+    else:
+        sub_id = obj["parent"]["subscription_details"]["subscription"]
+        sub = dict(truth.get(sub_id) or _subscription(sub_id, "gold", "active", 0))
+        sub["status"] = "active" if kind == "invoice.paid" else "past_due"
+        item = dict(sub["items"]["data"][0])
+        item["current_period_end"] = max([item["current_period_end"]] + [
+            line["period"]["end"] for line in obj["lines"]["data"] if line["amount"] >= 0])
+        truth[sub_id] = {**sub, "items": {"data": [item]}}
 
 
 FREE = "no_payment_required"
@@ -115,7 +138,7 @@ PATHS = {
         (3, checkout(30, kind=LATER, status="incomplete"), RAISED, "starter", None),
         (3, invoice((3_000, 30)), NOBODY, "starter", None),
         (4, late(3, checkout(30, kind=LATER)), APPLIED, "gold", 30),
-        (4, late(3, updated(30)), OLDER, "gold", 30),
+        (4, late(3, updated(30)), APPLIED, "gold", 30),
         (30, invoice((3_000, 60)), APPLIED, "gold", 60)],
     "a checkout delivered after its subscription stopped being paid": [
         (3, late(0, checkout(33, payment=FREE, status="paused")), APPLIED, "starter", 33),
@@ -162,7 +185,7 @@ PATHS = {
         (120, invoice((3_000, 150)), APPLIED, "gold", 150)],
     "yearly to monthly, the invoice delivered first": [
         (0, checkout(360, "gold_year"), APPLIED, "gold_year", 360),
-        (90, invoice((-22_500, 360), (3_000, 120)), APPLIED, "gold_year", 120),
+        (90, already(invoice((-22_500, 360), (3_000, 120)), updated(120, "gold")), APPLIED, "gold", 120),
         (90, updated(120, "gold"), APPLIED, "gold", 120)],
     "renewal with overage lines": [
         (0, checkout(30), APPLIED, "gold", 30),
@@ -175,8 +198,8 @@ PATHS = {
         (31, updated(60, status="past_due"), APPLIED, "starter", 60),
         (34, invoice((3_000, 60)), APPLIED, "gold", 60),
         (34, updated(60), APPLIED, "gold", 60),
-        (35, late(31, invoice((3_000, 60), kind="payment_failed")), OLDER, "gold", 60),
-        (35, late(31, updated(60, status="past_due")), OLDER, "gold", 60)],
+        (35, late(31, invoice((3_000, 60), kind="payment_failed")), APPLIED, "gold", 60),
+        (35, late(31, updated(60, status="past_due")), APPLIED, "gold", 60)],
     "cancelled at the end of the period": [
         (0, checkout(30), APPLIED, "gold", 30),
         (10, updated(30, cancel=True), APPLIED, "gold", 30),
@@ -232,10 +255,12 @@ async def test_customer_lifecycle(monkeypatch, path):
     sdk = ModuleType("stripe")
     sdk.Webhook = SimpleNamespace(construct_event=lambda body, signature, secret: None)
     monkeypatch.setitem(sys.modules, "stripe", sdk)
-    store, seen = InMemorySubscriptionStore(), []
+    store, seen, truth = InMemorySubscriptionStore(), [], {}
+    sdk.Subscription = SimpleNamespace(retrieve=lambda sub_id: truth[sub_id])
     for day, (kind, obj, readable, *happened), *_ in PATHS[path]:
         now = moment(day)
-        sdk.Subscription = SimpleNamespace(retrieve=lambda sub_id, found=readable: found)
+        if readable is not None or not happened:
+            happens(truth, kind, obj, readable)
         gateway = StripeBillingGateway(
             api_key="key-1", webhook_secret="secret-1", price_map=PRICES,
             unknown_price_plan_id="starter", billing_page="https://panel.example.com", now=lambda: now)
@@ -243,7 +268,7 @@ async def test_customer_lifecycle(monkeypatch, path):
         try:
             outcome = await apply_billing_event(
                 await gateway.verify_and_parse(body.encode(), "signature"),
-                subscriptions=store, plans=PLANS, default_plan_id="starter")
+                subscriptions=store, plans=PLANS, default_plan_id="starter", gateway=gateway)
         except PaymentProviderError:
             outcome = RAISED
         row = await store.get("acme")

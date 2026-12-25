@@ -144,8 +144,8 @@ Ask the row through the functions, never through its columns:
 A blank `expires_at` means "no end date", a malformed one never locks a paying customer out, and each
 function takes `now=` when you own the clock.
 
-`apply_billing_event(event, subscriptions=, plans=, default_plan_id=)` takes all of them on every call
-and returns a `BillingOutcome`. It is true in a condition (and `outcome.ok`) for `APPLIED` alone;
+`apply_billing_event(event, subscriptions=, plans=, default_plan_id=, gateway=)` takes all of them on every
+call and returns a `BillingOutcome`. It is true in a condition (and `outcome.ok`) for `APPLIED` alone;
 `outcome.written` says whether the row changed. Decide what to do on the outcome, never on what the log
 says: the log is for a person.
 
@@ -154,6 +154,7 @@ says: the log is for a person.
 | `APPLIED` | yes | the event is on the row | after a checkout, compare the row's `stripe_subscription_id` with the one it had: the outcome is the same when it took another's place (*One subscription for each customer*, below) |
 | `UNKNOWN_PLAN` | yes, all but the plan | nobody can name what was paid for: your catalog lacks the plan, or the gateway's `price_map` lacks the price or could not read it. The customer keeps the plan and the limits they had; one with no plan but the default gets `unknown_price_plan_id` | **tell a person, and answer with an error.** The next delivery is applied whole if the price can be read by then, or has been mapped |
 | `UNKNOWN_PURCHASE` | no | the same, for a purchase by a customer who has a plan. It did not pay for that plan, so the row stays as it was and the subscription on it is still followed | **tell a person, and answer with an error.** Somebody paid and has nothing for it yet: map the price, or end that subscription at the provider |
+| `NOT_READ_BACK` | no | the provider could not be asked what the subscription is now, its answer was not usable, or the call had no `gateway` | **answer with an error**: the next delivery asks again. Watch `billing_event_not_read_back`; see *Order*, below |
 | `UNKNOWN_CUSTOMER` | no | nobody on record matches | answer with an error; see below |
 | `OTHER_SUBSCRIPTION` | no | the event is about another subscription, or does not say which; or the row has no subscription because it is a courtesy, or `inactive` | nothing |
 | `OLDER_EVENT` | no | something newer is already on the row | nothing |
@@ -165,31 +166,58 @@ provider send the event again, for a few days, and there it helps: an invoice ca
 checkout that creates its row, and the redelivery finds it. When a paid invoice is still an
 `UNKNOWN_CUSTOMER` a day later, somebody is paying and has no plan: tell a person.
 
-**Order.** Webhooks arrive late, twice and in any order. An event is therefore compared with the row
-before it is applied, by the subscription it is about and by when it happened. Persist these three
-columns with the rest of the row, as text:
+**Order.** The order of webhooks is NOT trusted, and neither is what they say. They arrive late, twice
+and in any order, and even one on time says only a part: an old bill paid today says nothing of the year the
+customer bought yesterday. So an invoice, paid or failed, and an update are only the news that something
+changed. The engine asks the provider what the subscription is NOW, and writes the answer.
+
+* You MUST pass `gateway=`, the same object that parsed the webhook. Without it none of those events is
+  ever applied: each is a `NOT_READ_BACK`, and customers who pay run out at the end of the period.
+* You MUST answer `NOT_READ_BACK` with an error. The row is as it was: on the event's word alone a
+  customer who paid could be cut, and one who owes could be served. The provider sends it again, for a
+  few days. After an outage longer than that, ask for each row that ran out, under the same lock:
+  `apply_billing_event(await gateway.read_subscription(row.stripe_subscription_id), ...)`.
+
+If you write your own `BillingGateway`, its `read_subscription(subscription_id)` MUST:
+
+* ask the provider in that call. No cache, no copy of a webhook, and no replica that lags behind;
+* return a `BillingEvent` of type `subscription_updated` with that same `stripe_subscription_id` and the
+  subscription's own state: `status` (`active`, `past_due` or `canceled`; never `active` for one whose
+  latest bill was refused), `plan_id`, `expires_at` (the end of the period it is in), and
+  `cancel_at_period_end`;
+* put in `read_at` the time it ASKED, taken before the call, with its offset;
+* say `price_known=False` when it cannot name the plan. The plan the customer has then stays;
+* raise when the provider does not answer. Never guess, and never answer from memory.
+
+An answer of another type, about another subscription, with another status, with no `read_at`, or older
+than the row is not used: it is a `NOT_READ_BACK` too. An update that already has a `read_at` was read
+back by the adapter, and is not asked for again.
+
+A checkout and the end of a subscription are not read back here: `StripeBillingGateway` reads what a
+checkout sold, and an end is final. Persist these three columns with the rest of the row, as text; they
+put in order what was read:
 
 | Column | Holds the time of | Without it |
 | --- | --- | --- |
 | `bought_at` | the newest checkout whose plan could be named | an older checkout, delivered late, replaces a newer purchase |
-| `terms_at` | the newest event that said which plan this is | an older update, delivered late, brings an earlier plan back |
-| `state_at` | the newest event of any kind | an old failure, delivered late, undoes the payment that followed it |
+| `terms_at` | the newest facts that said which plan this is | a checkout told again brings an earlier plan back |
+| `state_at` | the newest facts of any kind | a checkout told again, or an answer that was not fresh, undoes what was read since |
 
 A store that drops them still tells subscriptions apart and still keeps a canceled one canceled.
 
-* A row you write yourself — a grant, a correction — should carry `terms_at` and `state_at`, or an
-  event from before it will overwrite it.
+* A row you write yourself — a grant, a correction — should carry `terms_at` and `state_at`, or
+  something from before it will overwrite it. Never a time that has not come: until it does, every
+  answer is older than the row.
 * A subscription opened outside a checkout (in the provider's dashboard) is another subscription.
   Write its id on the row yourself; its events are then followed.
-* What the gateway reads back for a checkout (`verify_checkout`, and the plan of a webhook's checkout)
-  is stamped with your clock, and every other webhook with the provider's. Keep the server's clock
-  synchronized: one that runs ahead makes the next events look old.
+* What the gateway reads is stamped with your clock. Keep the clocks of your servers synchronized: what
+  a slow one reads looks older than what a fast one wrote, and has to come again.
 
-**One event at a time for each customer.** `apply_billing_event` reads the row, decides, and writes it
-back. Two events of one customer that run together — two webhooks, or a webhook and the browser's
-`verify_checkout` — can each read the same row, and the last to write undoes the other: an upgrade
-can be lost that way. This is yours to prevent. Hold one lock per customer around the whole call, or
-put the events on a queue that handles each customer's in series:
+**One event at a time for each customer.** `apply_billing_event` reads the row, asks the provider, and
+writes the row back. Two events of one customer that run together — two webhooks, or a webhook and the
+browser's `verify_checkout` — can each read the same row, and the last to write undoes the other: an
+upgrade can be lost that way. This is yours to prevent. Hold one lock per customer around the whole call,
+or put the events on a queue that handles each customer's in series:
 
 ```python
 async def receive(event):
@@ -197,13 +225,14 @@ async def receive(event):
     tenant_id = event.tenant_id or (row.tenant_id if row else "")
     async with customer_lock(tenant_id):        # yours, shared by every process that applies events
         return await apply_billing_event(event, subscriptions=store, plans=plans,
-                                         default_plan_id="starter")
+                                         default_plan_id="starter", gateway=gateway)
 ```
 
-The row is read again inside the call, under the lock. Lock the tenant and not the provider's customer,
-because a checkout opened without `customer_id` creates a new one. An `asyncio.Lock` serves one process;
-with more, take the lock in the database, on the tenant's id — locking the row does not cover the first
-checkout, when there is no row yet.
+The row is read again inside the call, under the lock, and so is the subscription: the last to ask is the
+last to write. The lock lasts as long as the provider takes to answer. Lock the tenant and not the
+provider's customer, because a checkout opened without `customer_id` creates a new one. An `asyncio.Lock`
+serves one process; with more, take the lock in the database, on the tenant's id — locking the row does
+not cover the first checkout, when there is no row yet.
 
 **One subscription for each customer.** A checkout always opens a NEW subscription. A customer who goes
 through one while another is live pays for both. The row follows the newer one, so when that one ends
@@ -223,13 +252,15 @@ the row says `canceled` while the older is still being paid. This, too, is yours
 end of the period until that event arrives. To bridge those minutes, ask every question above with a
 clock that runs behind: `subscription_active(sub, now=lambda: datetime.now(timezone.utc) - grace)`.
 
-**Money.** The recorded price is what the provider **charged**, when the event says so; the catalog's
-`base_price` is only the fallback, and it is what a checkout with nothing to pay records. The limits are
-the catalog's for `event.plan_id`. `evaluate_budget` reads a limit of `0` as "no limit", so none is ever
-made up: when the plan is unknown, the customer has no terms to keep and `default_plan_id` is not in the
-catalog either, `apply_billing_event` raises `ValueError` and writes nothing. Put the default plan there.
+**Money.** The recorded price is what the provider **charged**, when the event says so: a checkout, or an
+invoice for the period the subscription is in. For any other event it is the subscription's recurring
+price. The catalog's `base_price` is only the fallback, and it is what a checkout with nothing to pay
+records. The limits are the catalog's for `event.plan_id`. `evaluate_budget` reads a limit of `0` as "no
+limit", so none is ever made up: when the plan is unknown, the customer has no terms to keep and
+`default_plan_id` is not in the catalog either, `apply_billing_event` raises `ValueError` and writes
+nothing. Put the default plan there.
 
-**The unsafe options.** `accept_out_of_order=True` skips the comparison, and
+**The unsafe options.** `accept_out_of_order=True` skips the comparison and the question, and
 `zero_limits_for_unknown_plan=True` writes an unknown plan with limits of `0`. They exist for a host
 that already does both jobs itself, and that is the only reason to pass them: with the first, a
 delayed invoice reactivates a canceled customer; with the second, an unmapped price is unlimited usage.
@@ -308,8 +339,9 @@ the second and third:
 | `customer.subscription.deleted` | `subscription_deleted` | |
 | anything else | `ignored` | |
 
-Every one of them carries when it happened and which subscription it is about, which is what
-`apply_billing_event` compares (section 6).
+Every one of them carries when it happened and which subscription it is about. What an invoice or an
+update says beyond that is not what the row gets: `apply_billing_event` asks `read_subscription`
+(section 6), which reads the subscription from Stripe and logs `stripe_subscription_unread` when it cannot.
 
 * **"Completed" is not "paid".** With a delayed method (a bank slip) the checkout completes first and
   gives nothing. The plan comes days later, with the event that says the payment cleared, or never.
@@ -325,9 +357,11 @@ Every one of them carries when it happened and which subscription it is about, w
   them carry `price_known=False`, and those that are written end as `UNKNOWN_PLAN`.
 * **A currency it cannot convert** leaves the event without an amount, with a WARNING. The payment
   still counts.
-* **A long invoice.** Stripe puts only the first lines in the webhook. If the subscription's line is
-  not among them the invoice moves no date, and the update that comes with a renewal does.
+* **A long invoice.** Stripe puts only the first lines in the webhook, and the subscription's own may not
+  be among them. The event then has no date, and the date on the row is right all the same: it comes from
+  the subscription.
 
 **The unsafe options.** `accept_unpaid_checkout=True` takes a completed checkout at its word, unpaid or
-not a subscription at all. `trust_event_status=False` does not read the subscription's status, neither on
-an update nor on a paid checkout. Pass neither unless your own code makes the check.
+not a subscription at all. `trust_event_status=False` does not read the subscription's status, neither in
+an update as it was sent nor on a paid checkout; `read_subscription` always does. Pass neither unless your
+own code makes the check.

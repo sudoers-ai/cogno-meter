@@ -10,7 +10,7 @@ import json
 import logging
 import pickle
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from random import Random
 from types import ModuleType, SimpleNamespace
@@ -863,6 +863,82 @@ async def test_no_charge_is_made_of_a_damaged_number(sdk, amount):
     assert sdk.calls == []
 
 
+# ── what a subscription is now ────────────────────────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_a_subscription_is_read_back_whole(sdk):
+    sdk.answers["subscription.retrieve"] = subscription(
+        price="price_silver", unit_amount=1000, customer="cus_1", current_period_end=END,
+        cancel_at_period_end=True)
+    assert await gateway().read_subscription("sub_1") == BillingEvent(
+        EVENT_SUBSCRIPTION_UPDATED, customer_id="cus_1", stripe_subscription_id="sub_1", plan_id="silver",
+        status="active", expires_at=END_ISO, cancel_at_period_end=True, amount_charged=10.0,
+        read_at=NOW_ISO)
+    assert sdk.calls == [("subscription.retrieve", ("sub_1",), {}, "key-1")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("options", [{}, {"trust_event_status": False}])
+@pytest.mark.parametrize("words,said", [
+    (["active", "trialing"], "active"), (OWING, "past_due"), (OVER, "canceled")])
+async def test_a_status_that_was_asked_for_is_always_the_one_that_was_answered(sdk, options, words, said):
+    for word in words:
+        sdk.answers["subscription.retrieve"] = subscription(status=word, item={"current_period_end": END})
+        now = await gateway(**options).read_subscription("sub_1")
+        assert (now.status, now.expires_at) == (said, END_ISO)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", [{"status": "active"}, subscription(price="price_retired")])
+async def test_a_price_read_back_that_nobody_can_name_names_no_plan(sdk, answer):
+    sdk.answers["subscription.retrieve"] = answer
+    now = await gateway().read_subscription("sub_1")
+    assert (now.plan_id, now.price_known, now.status) == ("", False, "active")
+
+
+@pytest.mark.asyncio
+async def test_a_subscription_that_cannot_be_read_is_raised_and_said(sdk, caplog):
+    sdk.answers["subscription.retrieve"] = provider_error("RateLimitError", "rate_limit")
+    with pytest.raises(PaymentProviderError) as caught:
+        await gateway().read_subscription("sub_1")
+    assert (caught.value.operation, caught.value.error, caught.value.code) == (
+        "read_subscription", "RateLimitError", "rate_limit")
+    assert [(r.levelno, r.getMessage(), r.exc_info) for r in caplog.records] == [
+        (logging.WARNING, "event=stripe_subscription_unread error=RateLimitError code=rate_limit", None)]
+
+
+@pytest.mark.asyncio
+async def test_a_checkout_told_again_does_not_hide_that_the_customer_is_leaving(sdk):
+    sdk.answers["checkout.retrieve"] = PAID
+    for leaving in (True, False):
+        sdk.answers["subscription.retrieve"] = subscription(cancel_at_period_end=leaving)
+        assert (await gateway().verify_checkout("cs_1")).cancel_at_period_end is leaving
+        assert (await parse("checkout.session.completed", PAID)).cancel_at_period_end is leaving
+
+
+@pytest.mark.asyncio
+async def test_what_is_read_is_as_old_as_the_question(sdk):
+    """Something can change while the provider answers, and is then not in the answer."""
+    clock = {"now": NOW}
+
+    def slow(answer):
+        def call(*args):
+            clock["now"] += timedelta(seconds=30)
+            return answer
+        return call
+
+    sdk.Subscription = SimpleNamespace(retrieve=slow(subscription(current_period_end=END)))
+    sdk.checkout = SimpleNamespace(Session=SimpleNamespace(retrieve=slow(PAID)))
+    slow_gateway = gateway(now=lambda: clock["now"])
+    assert (await slow_gateway.read_subscription("sub_1")).read_at == NOW_ISO
+    clock["now"] = NOW
+    assert (await slow_gateway.verify_checkout("cs_1")).occurred_at == NOW_ISO
+    clock["now"] = NOW
+    body = json.dumps({"type": "checkout.session.completed", "created": SAID, "data": {"object": PAID}})
+    event = await slow_gateway.verify_and_parse(body.encode(), "s")
+    assert (event.occurred_at, event.read_at) == (SAID_ISO, NOW_ISO)
+
+
 # ── the two halves together ───────────────────────────────────────────────────────────────
 
 @pytest.mark.asyncio
@@ -870,12 +946,13 @@ async def test_a_subscriptions_life_delivered_in_the_wrong_order(sdk):
     """Provider events in, the row out: a renewal, a failure and an end, each late or misplaced."""
     store = InMemorySubscriptionStore()
 
-    async def receive(kind, day, obj, status="active"):
-        sdk.answers["subscription.retrieve"] = subscription(status=status, current_period_end=END)
+    async def receive(kind, day, obj, status="active", until=END):
+        sdk.answers["subscription.retrieve"] = subscription(status=status, current_period_end=until)
         body = json.dumps({"type": kind, "created": SAID + day * 86_400,
                            "data": {"object": {"customer": "cus_1", **obj}}}).encode()
         await apply_billing_event(await gateway().verify_and_parse(body, "s"), subscriptions=store,
-                                  default_plan_id="starter", plans={"gold": Plan("Gold", 1_000, 0.5)})
+                                  default_plan_id="starter", plans={"gold": Plan("Gold", 1_000, 0.5)},
+                                  gateway=gateway())
         row = await store.get("acme")
         return row and (row.status, row.stripe_subscription_id, row.expires_at)
 
@@ -883,8 +960,8 @@ async def test_a_subscriptions_life_delivered_in_the_wrong_order(sdk):
     assert await receive("invoice.paid", 1, invoice) is None        # before its checkout
     assert await receive("checkout.session.completed", 1, PAID) == ("active", "sub_1", END_ISO)
     paid_up = ("active", "sub_1", "2030-03-17T17:46:45+00:00")
-    assert await receive("invoice.paid", 9, invoice) == paid_up
-    assert await receive("invoice.payment_failed", 8, invoice) == paid_up                  # late
+    assert await receive("invoice.paid", 9, invoice, until=END + 5) == paid_up
+    assert await receive("invoice.payment_failed", 8, invoice, until=END + 5) == paid_up   # late
     assert await receive("invoice.paid", 10, {"lines": lines(SAID)}) == paid_up            # one-off
     assert await receive("customer.subscription.deleted", 11, {"id": "sub_0"}) == paid_up  # another
     over = ("canceled", "sub_1", paid_up[2])
