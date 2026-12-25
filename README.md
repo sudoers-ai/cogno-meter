@@ -84,8 +84,9 @@ event about another subscription changes nothing, and only a new checkout brings
 The answer is a `BillingOutcome`, true for an event applied whole and for nothing else. A plan nobody can
 name never replaces the one the customer has: a change to one is an `UNKNOWN_PLAN`, and a purchase of one
 is an `UNKNOWN_PURCHASE`, written nowhere. Answer all three with an error, and tell a person about the
-last two. Persist the row's `bought_at`, `terms_at` and `state_at`, and apply one event at a time for each
-customer; both are explained in [`docs/HOST_INTEGRATION.md`](docs/HOST_INTEGRATION.md).
+last two. An invoice paid for a subscription that is over is a `PAID_BUT_ENDED`: tell a person too. Persist
+the row's `bought_at`, `terms_at` and `state_at`, and apply one event at a time for each customer; both are
+explained in [`docs/HOST_INTEGRATION.md`](docs/HOST_INTEGRATION.md).
 
 ## The payment gateway
 

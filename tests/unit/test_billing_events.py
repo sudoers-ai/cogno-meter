@@ -202,7 +202,7 @@ def test_only_an_event_applied_whole_is_true():
     assert [outcome for outcome in BillingOutcome if outcome.written] == [APPLIED, UNKNOWN]
     assert {outcome.value for outcome in BillingOutcome} == {
         "applied", "unknown_plan", "unknown_purchase", "not_read_back", "ignored", "unknown_customer",
-        "other_subscription", "older_event", "subscription_ended"}
+        "other_subscription", "older_event", "subscription_ended", "paid_but_ended"}
 
 
 @pytest.mark.asyncio
@@ -506,7 +506,8 @@ async def test_a_canceled_subscription_does_not_come_back(kind, day):
     """Whatever the time says, and on a store that kept no time at all."""
     for row in (ended(ROW, 3), replace(ended(ROW, 3), bought_at="", terms_at="", state_at="")):
         event = said(kind, day, plan_id="gold", status="active")
-        assert await apply(event, row) == (BillingOutcome.SUBSCRIPTION_ENDED, row)
+        ended_as = "paid_but_ended" if kind == EVENT_INVOICE_PAID else "subscription_ended"
+        assert await apply(event, row) == (ended_as, row)
 
 
 @pytest.mark.asyncio
@@ -747,6 +748,28 @@ async def test_only_the_literal_true_arms_the_unsafe_option(word):
     _, row = await apply(said(EVENT_SUBSCRIPTION_UPDATED, 9, plan_id="platinum"), ROW,
                          zero_limits_for_unknown_plan=word)
     assert terms(row) == terms(ROW)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("row", [ended(ROW, 5), ended(NAMELESS, 5)], ids=["its own", "none on the row"])
+async def test_money_for_a_subscription_that_ended_is_not_passed_over(row):
+    """Nothing brings it back, so nothing is written and nobody is asked; but somebody paid."""
+    provider = Says(TRUTH)
+    for day in (9, None, 2):                    # paid after the end, or before it and delivered late
+        paid = said(EVENT_INVOICE_PAID, day, amount_charged=30.0)
+        outcome, after = await apply(paid, row, gateway=provider)
+        assert outcome == "paid_but_ended" and after == row
+        assert not outcome.ok and not outcome.written
+    for silent in (said(EVENT_PAYMENT_FAILED, 9), said(EVENT_SUBSCRIPTION_UPDATED, 9)):
+        assert await apply(silent, row, gateway=provider) == (BillingOutcome.SUBSCRIPTION_ENDED, row)
+    assert provider.asked == []
+
+
+@pytest.mark.asyncio
+async def test_a_one_off_invoice_is_not_money_for_the_subscription_that_ended():
+    one_off = said(EVENT_INVOICE_PAID, 9, stripe_subscription_id="", amount_charged=30.0)
+    assert (await apply(one_off, ended(ROW, 5)))[0] is BillingOutcome.OTHER_SUBSCRIPTION
+    assert (await apply(one_off, ended(NAMELESS, 5)))[0] is BillingOutcome.SUBSCRIPTION_ENDED
 
 
 @pytest.mark.asyncio

@@ -207,7 +207,7 @@ PATHS = {
     "cancelled at once": [
         (0, checkout(30), APPLIED, "gold", 30),
         (10, deleted(), APPLIED, "starter", 30),
-        (11, late(9, invoice((3_000, 60))), ENDED, "starter", 30),
+        (11, late(9, invoice((3_000, 60))), BillingOutcome.PAID_BUT_ENDED, "starter", 30),
         (11, updated(60), ENDED, "starter", 30)],
     "reactivated by a new checkout": [
         (0, checkout(30), APPLIED, "gold", 30),

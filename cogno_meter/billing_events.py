@@ -124,6 +124,9 @@ class BillingOutcome(str, Enum):
     OLDER_EVENT = "older_event"
     #: The subscription on the row is canceled, and a canceled subscription does not come back.
     SUBSCRIPTION_ENDED = "subscription_ended"
+    #: The same, for an invoice of that subscription that was PAID: money came in and gives nothing. A
+    #: person has to look. It is no news when it was paid before the end and only delivered after it.
+    PAID_BUT_ENDED = "paid_but_ended"
 
     @property
     def ok(self) -> bool:
@@ -192,7 +195,9 @@ def _refusal(event: BillingEvent, current: Subscription) -> Optional[BillingOutc
         return None                     # an end is final: nothing that happened later undoes it
     if current.status == "canceled" and (event.type != EVENT_CHECKOUT_COMPLETED
                                          or event.stripe_subscription_id):
-        return BillingOutcome.SUBSCRIPTION_ENDED
+        # A one-off sale names no subscription, and is not money for this one.
+        paid = event.type == EVENT_INVOICE_PAID and bool(event.stripe_subscription_id)
+        return BillingOutcome.PAID_BUT_ENDED if paid else BillingOutcome.SUBSCRIPTION_ENDED
     if _is_hearsay(event):
         return None                     # it is not what the row gets, so its age decides nothing
     when = event.read_at or event.occurred_at
@@ -292,7 +297,8 @@ async def apply_billing_event(event: BillingEvent, *, subscriptions: Subscriptio
     * only a checkout puts another subscription on the row. Any other event about a subscription
       that is not the stored one, or that does not say which it is about, changes nothing; nor does
       any when the row is a courtesy, or a plan that never started, with no subscription;
-    * a canceled subscription does not come back: only the checkout of a new one reactivates;
+    * a canceled subscription does not come back: only the checkout of a new one reactivates. An invoice
+      of it that is paid is a ``PAID_BUT_ENDED``, for a person to see;
     * any other event is only the news that something changed, whatever its age. The answer of
       :meth:`BillingGateway.read_subscription` is what is written. When it raises, when it is not
       usable (see the port), when it is older than the row, or with no ``gateway``, nothing is

@@ -159,10 +159,12 @@ says: the log is for a person.
 | `OTHER_SUBSCRIPTION` | no | the event is about another subscription, or does not say which; or the row has no subscription because it is a courtesy, or `inactive` | nothing, unless it is an `invoice_paid` that names a subscription: then **tell a person**. Somebody paid for a subscription that no row follows, and has nothing for it here. It is no news when that subscription's own checkout is applied a moment later |
 | `OLDER_EVENT` | no | something newer is already on the row | nothing |
 | `SUBSCRIPTION_ENDED` | no | the stored subscription is canceled, and only a new checkout brings a customer back | nothing |
+| `PAID_BUT_ENDED` | no | an invoice of that canceled subscription was paid: the provider allows it for one left open | **tell a person.** Somebody paid and has nothing for it: refund the invoice, or sell them a new subscription. It is no news when the invoice was paid before the end and only arrived after it |
 | `IGNORED` | no | not an event a subscription reacts to | nothing |
 
 Answer the webhook with 200 for the outcomes that say *nothing*, and for `APPLIED`; also when an
-`OTHER_SUBSCRIPTION` is one to tell a person about. An error makes the provider send the event again,
+`OTHER_SUBSCRIPTION` is one to tell a person about, and for `PAID_BUT_ENDED`: told again, the event ends
+the same way. An error makes the provider send the event again,
 for a few days, and there it helps: an invoice can arrive **before** the checkout that creates its row,
 and the redelivery finds it. When a paid invoice is still an `UNKNOWN_CUSTOMER` a day later, somebody is
 paying and has no plan: tell a person.

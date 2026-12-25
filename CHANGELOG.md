@@ -19,6 +19,7 @@
     catalog, or at a price the gateway could not name or read — never replaces the one the customer has:
     a change to one is an `UNKNOWN_PLAN`, and a purchase of one is an `UNKNOWN_PURCHASE`, which writes
     nothing. The host answers both with an error.
+  - An invoice paid for a subscription that is canceled gives nothing, and says so: `PAID_BUT_ENDED`.
   - `plans` is required too. With no catalog to take a limit from, it raises `ValueError` instead of
     writing `0`, which means "no limit".
   - `zero_limits_for_unknown_plan` undoes that last rule and is marked UNSAFE. No option turns the question
