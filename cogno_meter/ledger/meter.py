@@ -1,0 +1,580 @@
+"""
+cogno_meter.ledger.meter — who is charged for a call, and what is written down.
+
+:class:`Meter` is the one door into the ledger. It prices each call once, stamps the day's exchange
+rate, and writes to both shapes of it: the TOTALS (allowance and bill) and the FINE rows (reports
+and the daily ceiling). A component that spends holds the meter, never a store: a store writes one
+half, and the other half is the invoice.
+
+Three things it promises about money:
+
+* usage is written for the company that was PASSED, and a row that names another one is refused
+  before anything is written;
+* the totals advance by exactly what the fine rows carry;
+* a write that failed raises (:class:`~cogno_meter.ledger.errors.LedgerWriteError`), and says which
+  of the two ledgers already holds the usage.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import math
+import re
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from decimal import Decimal
+from functools import partial
+from typing import (Any, Callable, Collection, Iterable, Optional, Protocol, Sequence, TypeVar,
+                    runtime_checkable)
+
+from cogno_meter.billing import compute_bill
+from cogno_meter.ledger.breakdown import StageUsage
+from cogno_meter.ledger.checks import (
+    MAX_INSTANT,
+    MAX_RATE,
+    check_company,
+    check_number,
+    check_period,
+    check_positive,
+    check_switch,
+    names,
+)
+from cogno_meter.ledger.errors import LedgerRefused, LedgerWriteError
+from cogno_meter.ledger.events import (
+    MESSAGE_MODALITY,
+    PAID_CALL_MODALITY,
+    MeteredTurn,
+    UsageEvent,
+    absorbed_by_platform,
+    brl,
+    check_event,
+    price_event,
+    rows_of_calls,
+)
+from cogno_meter.ledger.periods import current_period
+from cogno_meter.ledger.rules import LedgerRules
+from cogno_meter.ledger.skills import turn_skill_key
+from cogno_meter.ledger.stores import UsageEventStore, UsageStore
+from cogno_meter.pricing import PriceBook
+from cogno_meter.types import Bill, Plan
+
+logger = logging.getLogger("cogno_meter.ledger.meter")
+
+_T = TypeVar("_T")
+_LABEL = re.compile(r"[A-Za-z0-9_.:\-]{1,64}\Z")
+
+
+@runtime_checkable
+class UsageRecorder(Protocol):
+    """What a component that spends has to hold. A bare :class:`UsageEventStore` is NOT one."""
+
+    async def record_events(self, events: "Sequence[UsageEvent]", *, tenant_id: str) -> Any: ...
+
+
+def require_recorder(recorder: Optional[Any], *, component: str,
+                     allow_unmetered: bool = False) -> Optional[Any]:
+    """Check an injected recorder when the component is BUILT.
+
+    Early, because the paths that record swallow their errors (counting must not break the work
+    being counted): a wrong one would only show up as a short invoice at the end of the month.
+    ``None`` is refused for the same reason. ``allow_unmetered=True`` accepts it — unsafe: whatever
+    the component spends is then in no ledger, no ceiling and no bill."""
+    check_switch(allow_unmetered, "allow_unmetered")
+    if recorder is None and not allow_unmetered:
+        raise TypeError(
+            f"{component} needs a UsageRecorder and got None: what it spends would be recorded "
+            f"nowhere. Pass allow_unmetered=True if that is the decision.")
+    if recorder is None or isinstance(recorder, UsageRecorder):
+        return recorder
+    raise TypeError(
+        f"{component} needs a UsageRecorder (e.g. cogno_meter.ledger.Meter), got "
+        f"{type(recorder).__name__}. A bare UsageEventStore writes only the fine rows: the "
+        f"allowance and the overage would not see this usage.")
+
+
+@dataclass(frozen=True)
+class TurnFacts:
+    """What the caller knows about a turn that its metrics do not say. Labels: none of it changes
+    an amount."""
+
+    #: Who executed it. "" = not recorded.
+    persona_id: str = ""
+    #: A hand-over inside the turn (:attr:`UsageEvent.is_lean`).
+    is_lean: bool = False
+    #: The tools it used. An empty list means it used NONE; ``None`` means nobody knows, and the
+    #: rows then carry no skill key.
+    tools: "Optional[Sequence[str]]" = None
+    #: ``model -> "tenant" | "platform" | None``: whose credential that model was charged to.
+    #: ``None`` for a model that cannot be told apart — not measured, never a guess.
+    key_origin: "Optional[Callable[[str], Optional[str]]]" = None
+
+
+class ExtraEvents(Protocol):
+    """Rows of a turn that no stage's metrics carry, because a TOOL spent them.
+
+    Called once per turn. Each row is for the company and the period given. A row of
+    ``PAID_CALL_MODALITY`` brings its own price; any other is priced by the book."""
+
+    def __call__(self, ctx: Any, *, tenant_id: str, period: str, identity_id: str,
+                 session_id: str) -> "Sequence[UsageEvent]": ...
+
+
+@dataclass(frozen=True)
+class LedgerWrite:
+    """What a call to the meter wrote."""
+
+    #: The ``(company, period)`` totals that advanced.
+    totals: "tuple[tuple[str, str], ...]" = ()
+    #: Fine rows written. 0 with no fine ledger.
+    rows: int = 0
+
+
+@dataclass
+class TurnUsage:
+    """What one turn cost the company it was recorded for."""
+
+    billable_tokens: int
+    provider_cost_usd: float
+    #: The fine rows written, one list per entry of ``ctx.stage_metrics``. Empty with no fine
+    #: ledger. Take a stage's cost from here; pricing it again is a second answer.
+    stage_rows: list = field(default_factory=list)
+    #: The rows that belong to no stage (:class:`ExtraEvents`). Empty with no fine ledger.
+    tool_rows: list = field(default_factory=list)
+    #: What the calls the platform pays for cost. NOT part of the two amounts above.
+    platform_cost_usd: float = 0.0
+
+
+@dataclass
+class _Total:
+    tokens: int = 0
+    usd: float = 0.0
+    brl: float = 0.0
+
+
+class Meter:
+    """Records usage, and computes the bill from what was recorded.
+
+    Everything that decides an amount is required: the price book, the name the embedder is priced
+    under, and the two rates — ``rules.unstamped_rate``, for a row that carries none, and
+    ``fallback_rate``, for a total with no row to stamp. ``fx`` answers the day's rate
+    (``async today()``); its rate is stamped on every row. ``events=None`` keeps no fine rows, and
+    is written out by whoever decides it.
+
+    ``platform_stages`` names the calls whose cost the PLATFORM absorbs: they stay out of the
+    company's totals, and their fine rows are filed under ``platform_tenant``.
+
+    ``raw_store_errors=True`` lets a store's own exception through instead of a
+    :class:`LedgerWriteError`. Unsafe: its text may carry an address or a credential, and nothing
+    says which ledger holds the usage."""
+
+    def __init__(
+        self,
+        store: UsageStore,
+        *,
+        events: Optional[UsageEventStore],
+        rules: LedgerRules,
+        book: PriceBook,
+        embedding_model: str,
+        fallback_rate: float,
+        fx: Optional[Any] = None,
+        period_fn: "Callable[[], str]" = current_period,
+        platform_stages: "Collection[str]" = frozenset(),
+        platform_tenant: str = "",
+        extra_events: "Sequence[ExtraEvents]" = (),
+        facts_of: "Optional[Callable[[Any], TurnFacts]]" = None,
+        skill_of: "Callable[[str], str]" = str,
+        plan_for: "Optional[Callable[[str], Optional[Plan]]]" = None,
+        hard_limit: bool = False,
+        no_allowance_is_unlimited: bool = False,
+        raw_store_errors: bool = False,
+    ) -> None:
+        check_positive(fallback_rate, "fallback_rate", most=MAX_RATE)
+        for value, name in ((hard_limit, "hard_limit"), (raw_store_errors, "raw_store_errors"),
+                            (no_allowance_is_unlimited, "no_allowance_is_unlimited")):
+            check_switch(value, name)
+        if not isinstance(embedding_model, str) or not embedding_model.strip():
+            raise LedgerRefused("model_missing", "embedding_model")
+        if hard_limit and plan_for is None:
+            raise LedgerRefused("no_plan", "plan_for")
+        self._platform_stages = names(platform_stages, "platform_stages")
+        if self._platform_stages:
+            check_company(platform_tenant, "platform_tenant")
+        self._platform_tenant = platform_tenant
+        self._store = store
+        self._events = events
+        self._rules = rules
+        self._book = book
+        self._embedding_model = embedding_model
+        self._fallback_rate = fallback_rate
+        self._fx = fx
+        self._period_fn = period_fn
+        self._extra_events = tuple(extra_events)
+        self._facts_of = facts_of
+        self._skill_of = skill_of
+        self._plan_for = plan_for
+        self._hard_limit = hard_limit
+        self._no_allowance_is_unlimited = no_allowance_is_unlimited
+        self._raw_store_errors = raw_store_errors
+        self._checked = rules.unchecked is not True
+
+    # ── the allowance ─────────────────────────────────────────────────────────────────────
+    async def allow(self, scope: str) -> bool:
+        """Whether ``scope`` may run another turn. Always, without ``hard_limit``: overage is
+        charged and not blocked.
+
+        With it, a company whose plan cannot be read, or grants nothing, is NOT allowed.
+        ``no_allowance_is_unlimited=True`` reads both as "no limit" — unsafe: a plan that failed to
+        load then runs for free without end."""
+        if not self._hard_limit or self._plan_for is None:
+            return True
+        self._named(scope, "scope")
+        plan = self._plan_for(scope)
+        if plan is None:
+            return self._no_allowance_is_unlimited
+        limit = plan.monthly_token_limit
+        if isinstance(limit, bool) or not isinstance(limit, (int, float)):
+            return False
+        if limit <= 0 or limit == math.inf:
+            return self._no_allowance_is_unlimited
+        return await self._store.total(scope, self._period_fn()) < limit
+
+    # ── writing ───────────────────────────────────────────────────────────────────────────
+    async def record_turn(self, tenant_id: str, ctx: MeteredTurn, *, identity_id: str = "",
+                          session_id: str = "", started_at: float = 0.0,
+                          turn_failed: bool = False) -> TurnUsage:
+        """Record one finished turn for ``tenant_id``.
+
+        ``started_at`` (epoch seconds) is when the turn STARTED, and every row carries it: a turn's
+        rows then share one instant, and a turn that changes something about the customer is filed
+        before that change and not after it. 0 leaves it to the store.
+
+        ``turn_failed`` labels the rows of a turn that died half-way. It changes no amount: what
+        was spent was spent."""
+        if self._checked:
+            check_company(tenant_id)
+            check_number(started_at or 0.0, "started_at", most=MAX_INSTANT)
+        period = self._period_fn()
+        if self._checked:
+            check_period(period)
+        facts = self._facts(ctx)
+        calls = list(ctx.stage_metrics)
+        by_platform = [(m.stage or "") in self._platform_stages for m in calls]
+        by_stage = rows_of_calls(
+            calls, tenant_id=tenant_id, period=period, book=self._book, rules=self._rules,
+            embedding_model=self._embedding_model, identity_id=identity_id, session_id=session_id,
+            is_lean=bool(facts.is_lean))
+        extra = [self._extra(produce, ctx, tenant_id=tenant_id, period=period,
+                             identity_id=identity_id, session_id=session_id)
+                 for produce in self._extra_events]
+
+        # What the company is charged: its own calls and what its tools spent. The amounts are the
+        # rows' own, so the totals and the rows cannot disagree.
+        own = [e for rows, platform in zip(by_stage, by_platform) if not platform for e in rows]
+        charged = own + [e for rows in extra for e in rows]
+        billable = sum(e.total_tokens for e in charged)
+        # Added in this order, and not in the rows': the last bit of a sum of fractions depends on
+        # it, and what is priced by the token has always been added before what is priced by the call.
+        provider_usd = sum(e.provider_cost_usd for e in charged if not _per_call(e))
+        for rows in extra:
+            provider_usd += sum(e.provider_cost_usd for e in rows if _per_call(e))
+        platform_usd = sum(e.provider_cost_usd for rows, platform in zip(by_stage, by_platform)
+                           if platform for e in rows)
+
+        # Filed in place: `by_stage` stays aligned with the turn's metrics.
+        for rows, platform in zip(by_stage, by_platform):
+            if platform:
+                absorbed_by_platform(rows, platform_tenant=self._platform_tenant)
+        events = [e for rows in by_stage for e in rows] + [e for rows in extra for e in rows]
+        self._label(events, facts, started_at=started_at, turn_failed=turn_failed)
+        if self._checked:
+            for e in events:
+                check_event(e)
+        if self._events is None:
+            events = []
+        if events:
+            # Stamped first: the total in BRL is the sum of what the company's own rows carry.
+            await self._stamp_rate(events)
+            provider_brl = sum(brl(e, self._rules) for e in charged)
+        else:
+            provider_brl = provider_usd * (await self._todays_rate() or self._fallback_rate)
+        await self._write([((tenant_id, period), _Total(billable, provider_usd, provider_brl))],
+                          events)
+        kept = self._events is not None
+        return TurnUsage(billable_tokens=billable, provider_cost_usd=provider_usd,
+                         stage_rows=by_stage if kept else [],
+                         tool_rows=[e for rows in extra for e in rows] if kept else [],
+                         platform_cost_usd=platform_usd)
+
+    async def record_events(self, events: "Iterable[UsageEvent]", *,
+                            tenant_id: str) -> LedgerWrite:
+        """Record usage spent OUTSIDE a turn, for ``tenant_id``, in both ledgers.
+
+        The rows are priced here: whoever spends builds the row, the meter puts the money on it. A
+        row that names another company refuses the whole call, and nothing is written."""
+        rows = list(events)
+        self._only(rows, tenant_id)
+        return await self._record(rows)
+
+    async def record_mixed_events(self, events: "Iterable[UsageEvent]") -> LedgerWrite:
+        """:meth:`record_events` for rows of SEVERAL companies, each written to the one it names.
+
+        Unsafe wherever the rows are meant to be one company's: nothing here can tell a row that
+        names the wrong one, and that company is the one that pays."""
+        return await self._record(list(events))
+
+    async def record_unbilled_events(self, events: "Iterable[UsageEvent]", *,
+                                     tenant_id: str) -> LedgerWrite:
+        """Record usage in the FINE rows only: priced, counted, and charged to nobody's allowance.
+
+        For what the platform absorbs (:func:`absorbed_by_platform`, with ``tenant_id`` the
+        platform's own). With no fine ledger there is nowhere to write it, and the answer says 0
+        rows."""
+        rows = list(events)
+        self._only(rows, tenant_id)
+        if not rows or self._events is None:
+            return LedgerWrite()
+        self._price(rows)
+        await self._stamp_rate(rows)
+        return await self._write([], rows)
+
+    async def _record(self, rows: "list[UsageEvent]") -> LedgerWrite:
+        if not rows:
+            return LedgerWrite()
+        self._price(rows)
+        await self._stamp_rate(rows)
+        totals: "dict[tuple[str, str], _Total]" = {}
+        for e in rows:
+            acc = totals.setdefault((e.tenant_id, e.period or self._period_fn()), _Total())
+            acc.tokens += e.total_tokens
+            acc.usd += e.provider_cost_usd
+            acc.brl += brl(e, self._rules)
+        return await self._write(list(totals.items()), rows)
+
+    def _only(self, rows: "Sequence[UsageEvent]", tenant_id: str) -> None:
+        """Every row is ``tenant_id``'s. Not something ``unchecked`` turns off."""
+        check_company(tenant_id)
+        if any(e.tenant_id != tenant_id for e in rows):
+            raise LedgerRefused("other_company", "tenant_id")
+
+    def _price(self, rows: "Sequence[UsageEvent]") -> None:
+        """Check every row, price every row, and only then touch any."""
+        if self._checked:
+            for e in rows:
+                check_event(e)
+        for e, cost in zip(rows, [price_event(e, self._book, self._rules) for e in rows]):
+            e.provider_cost_usd = cost
+
+    def _extra(self, produce: ExtraEvents, ctx: Any, *, tenant_id: str, period: str,
+               identity_id: str, session_id: str) -> "list[UsageEvent]":
+        rows = list(produce(ctx, tenant_id=tenant_id, period=period, identity_id=identity_id,
+                            session_id=session_id))
+        if any(e.tenant_id != tenant_id for e in rows):
+            raise LedgerRefused("other_company", "tenant_id")
+        if any(e.period != period for e in rows):
+            raise LedgerRefused("other_period", "period")
+        self._price(rows)
+        return rows
+
+    async def _write(self, totals: "Sequence[tuple[tuple[str, str], _Total]]",
+                     rows: "Sequence[UsageEvent]") -> LedgerWrite:
+        """The totals, then the fine rows. Two stores and no transaction across them, so whoever is
+        told it failed is told what had already been written."""
+        fine = self._events
+        if fine is None:
+            rows = []
+        done: "list[tuple[str, str]]" = []
+        for (scope, period), t in totals:
+            await self._attempt("totals", done, rows, partial(
+                self._store.add, scope, period, billable_tokens=int(t.tokens),
+                provider_cost_usd=float(t.usd), provider_cost_brl=float(t.brl)))
+            done.append((scope, period))
+        if rows and fine is not None:
+            await self._attempt("rows", done, rows, partial(fine.record_many, rows))
+        return LedgerWrite(totals=tuple(done), rows=len(rows))
+
+    async def _attempt(self, what: str, done: "Sequence[tuple[str, str]]",
+                       rows: "Sequence[UsageEvent]", write: "Callable[[], Any]") -> None:
+        try:
+            await write()
+            return
+        except asyncio.CancelledError:
+            logger.warning("event=ledger_write_interrupted failed=%s totals_written=%d "
+                           "rows_missing=%d", what, len(done), len(rows))
+            raise
+        except Exception as exc:                       # noqa: BLE001 — re-raised below, by class
+            if self._raw_store_errors:
+                raise
+            error_class = type(exc).__name__
+        logger.warning("event=ledger_write_failed failed=%s totals_written=%d rows_missing=%d "
+                       "error=%s", what, len(done), len(rows), error_class)
+        # Out of the handler, so the store's exception is not chained to this one.
+        raise LedgerWriteError(failed=what, totals_written=tuple(done), rows_missing=len(rows),
+                               error_class=error_class)
+
+    # ── labels: they never cost a row ─────────────────────────────────────────────────────
+    def _facts(self, ctx: Any) -> TurnFacts:
+        read = self._facts_of
+        if read is None:
+            return TurnFacts()
+
+        def asked() -> TurnFacts:
+            facts = read(ctx)
+            if not isinstance(facts, TurnFacts):
+                raise TypeError("facts_of answers a TurnFacts")
+            return facts
+        return _label_or(TurnFacts(), asked)
+
+    def _label(self, events: "Sequence[UsageEvent]", facts: TurnFacts, *, started_at: float,
+               turn_failed: bool) -> None:
+        persona_id = str(facts.persona_id or "")
+        tools, origin_of = facts.tools, facts.key_origin
+        skills = "" if tools is None else _label_or(
+            "", lambda: turn_skill_key(tools, skill_of=self._skill_of))
+        origins: "dict[str, Optional[str]]" = {} if origin_of is None else {
+            model: _label_or(None, partial(origin_of, model)) for model in {e.model for e in events}}
+        for e in events:
+            if started_at:
+                e.created_at = float(started_at)
+            if turn_failed:
+                e.turn_failed = True
+            if persona_id:
+                e.persona_id = persona_id
+            if origins.get(e.model) is not None:
+                e.key_origin = origins[e.model]
+            if skills:
+                e.skills = skills
+
+    # ── the rate ──────────────────────────────────────────────────────────────────────────
+    async def _todays_rate(self) -> "Optional[float]":
+        """The day's rate, or ``None``. A rate that cannot be had, or is no rate, never costs a
+        record: the usage is written and converts at the rate named for that case."""
+        if self._fx is None:
+            return None
+        if not self._checked:
+            return float(await self._fx.today() or 0.0) or None
+        try:
+            rate = await self._fx.today()
+        except Exception as exc:                       # noqa: BLE001
+            logger.warning("event=ledger_rate_unavailable error=%s", type(exc).__name__)
+            return None
+        if not rate:
+            return None
+        if isinstance(rate, Decimal):
+            rate = float(rate)
+        try:
+            check_positive(rate, "fx", most=MAX_RATE)
+        except LedgerRefused as refused:
+            logger.warning("event=ledger_rate_refused reason=%s", refused.code)
+            return None
+        return float(rate)
+
+    async def _stamp_rate(self, events: "Sequence[UsageEvent]") -> None:
+        rate = await self._todays_rate()
+        if rate:
+            for e in events:
+                e.fx_usd_brl = rate
+
+    # ── reading ───────────────────────────────────────────────────────────────────────────
+    def _named(self, company: str, field: str, period: Optional[str] = None) -> None:
+        """Whose, and of which month: asked here too, so a store that does not ask is no gap."""
+        if self._checked:
+            check_company(company, field)
+            if period is not None:
+                check_period(period)
+
+    async def usage_by_stage(self, tenant_id: str, *,
+                             period: Optional[str] = None) -> "list[StageUsage]":
+        """Usage by stage and model. Empty with no fine ledger."""
+        self._named(tenant_id, "tenant_id", period)
+        if self._events is None:
+            return []
+        return await self._events.by_stage(tenant_id, period=period)
+
+    async def origin_tokens(self, tenant_id: str, *, period: Optional[str] = None,
+                            since: Optional[float] = None) -> "Optional[dict[Optional[str], int]]":
+        """Tokens by whose credential was charged (:meth:`UsageEventStore.origin_tokens`).
+
+        ``None`` = there is nothing to read it from, which is not "none were used" (``{}``): a
+        discount computed from the first would be a guess."""
+        self._named(tenant_id, "tenant_id", period)
+        read = getattr(self._events, "origin_tokens", None) if self._events is not None else None
+        if read is None:
+            return None
+        return await read(tenant_id, period=period, since=since)
+
+    # ── the bill ──────────────────────────────────────────────────────────────────────────
+    async def claim_overage(self, scope: str, period: str) -> bool:
+        """Take the right to charge ``period`` once (:meth:`UsageStore.claim_overage_billing`). A
+        store that cannot promise ONCE is answered ``False``: better unbilled than billed twice."""
+        self._named(scope, "scope", period)
+        claim = getattr(self._store, "claim_overage_billing", None)
+        if claim is None:
+            logger.warning("event=overage_claim_unsupported store=%s", type(self._store).__name__)
+            return False
+        return bool(await claim(scope, period))
+
+    async def release_overage(self, scope: str, period: str) -> None:
+        """Give the claim back after a charge that failed."""
+        self._named(scope, "scope", period)
+        release = getattr(self._store, "release_overage_billing", None)
+        if release is not None:
+            await release(scope, period)
+
+    async def bill(self, scope: str, plan: Plan, *, period: str = "") -> Bill:
+        """The bill of ``period`` (the current one when it is left out) from the totals."""
+        self._named(scope, "scope")
+        period = period or self._period_fn()
+        billable = await self._store.total(scope, period)
+        read_cost = getattr(self._store, "provider_cost_usd", None)
+        if read_cost is None:
+            logger.warning("event=ledger_provider_cost_unread store=%s",
+                           type(self._store).__name__)
+        provider_usd = await read_cost(scope, period) if read_cost is not None else 0.0
+        return compute_bill(plan=plan, billable_tokens=billable, provider_cost_usd=provider_usd,
+                            book=self._book)
+
+
+def _per_call(event: UsageEvent) -> bool:
+    return str(event.modality or "").lower() == PAID_CALL_MODALITY
+
+
+def _label_or(missing: _T, read: "Callable[[], _T]") -> _T:
+    """A label, or ``missing`` when it cannot be read: a label never costs the row it was for."""
+    try:
+        return read()
+    except Exception as exc:                           # noqa: BLE001
+        logger.warning("event=ledger_labels_unread error=%s", type(exc).__name__)
+        return missing
+
+
+#: What :func:`record_outbound` is given: a bound :meth:`Meter.record_events`, and nothing that
+#: could ask how much credit is left.
+RecordUsage = Callable[..., Any]
+
+
+async def record_outbound(record: "Optional[RecordUsage]", *, tenant_id: str, stage: str,
+                          text: str, identity_id: str = "") -> bool:
+    """Count ONE message that left without a turn (a reminder, an alert). Zero cost, still a row.
+
+    Counting is not gating. This runs AFTER the message is gone, so it never blocks and never
+    raises; and it is handed a bound method and not a meter, so a path that must keep a promise
+    has no way to ask whether there is credit for it.
+
+    Returns whether a row was WRITTEN. ``False`` means it went out and was not counted."""
+    if record is None:
+        return False
+    now = datetime.now(timezone.utc)
+    try:
+        check_company(tenant_id)
+        written = await record([UsageEvent(
+            tenant_id=tenant_id, period=current_period(now=now), stage=stage, model="",
+            modality=MESSAGE_MODALITY, tokens_in=0, tokens_out=0, total_tokens=0,
+            provider_cost_usd=0.0, identity_id=identity_id or "", chars=len(text or ""),
+            created_at=now.timestamp())], tenant_id=tenant_id)
+    except Exception as exc:                           # noqa: BLE001 — the message already left
+        logger.warning("event=outbound_usage_record_failed stage=%s error=%s",
+                       stage if isinstance(stage, str) and _LABEL.match(stage) else "-",
+                       type(exc).__name__)
+        return False
+    return written.rows > 0 if isinstance(written, LedgerWrite) else True

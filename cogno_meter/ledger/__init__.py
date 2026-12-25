@@ -1,7 +1,16 @@
 """
 cogno_meter.ledger — the book of what was used: which company, how much, at what price.
 
-Import it by its path: ``import cogno_meter.ledger``.
+The rest of the library is arithmetic over usage somebody else kept. This is the keeping: a call
+becomes a priced row (:mod:`~cogno_meter.ledger.events`), the :class:`Meter` writes it for the
+company it was given, and the readers cut it by day, by person, by model, by skill
+(:mod:`~cogno_meter.ledger.breakdown`, :mod:`~cogno_meter.ledger.skills`,
+:mod:`~cogno_meter.ledger.profile`).
+
+No database is touched here. :class:`UsageStore` and :class:`UsageEventStore` are what a durable
+adapter implements; the in-memory ones are for development and tests.
+
+Import it by its path: ``from cogno_meter.ledger import Meter``.
 """
 
 from cogno_meter.ledger.breakdown import (
@@ -30,6 +39,17 @@ from cogno_meter.ledger.events import (
     events_from_context,
     price_event,
     usage_from_context,
+)
+from cogno_meter.ledger.meter import (
+    ExtraEvents,
+    LedgerWrite,
+    Meter,
+    RecordUsage,
+    TurnFacts,
+    TurnUsage,
+    UsageRecorder,
+    record_outbound,
+    require_recorder,
 )
 from cogno_meter.ledger.periods import current_period, previous_period
 from cogno_meter.ledger.profile import (
@@ -84,6 +104,9 @@ from cogno_meter.ledger.stores import (
 )
 
 __all__ = [
+    # the door
+    "Meter", "LedgerWrite", "TurnUsage", "TurnFacts", "ExtraEvents", "UsageRecorder",
+    "RecordUsage", "require_recorder", "record_outbound",
     # what it reads by
     "LedgerRules", "StageRules", "RoomRules", "strict_zone", "STAGE_KEY_PREFIX",
     "STAGE_KEY_CONVERSATION",
