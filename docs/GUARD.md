@@ -6,7 +6,53 @@ and decides.
 
 | Module | What it owns |
 | --- | --- |
+| `ceilings` | The pre-turn gate: four daily ceilings, the monthly quota, the subscription, and the second limit past a crossed ceiling. |
 | `plans` | The shape of a plan, the daily token share, the catalogue lookup, the premium predicate. |
 
 Yours: the plan values, the stores, the clock and the period, the texts people read, the payment
 provider, the list of exempt tenants.
+
+## The gate
+
+```python
+guard = BudgetGuard(
+    tenants=tenants, subscriptions=subscriptions, identities=contacts,
+    events=ledger, usage=monthly_usage,
+    catalogue=PlanCatalogue(plans, fallback_id="starter"),
+    policy=GuardPolicy(on_ledger_failure=OnFailure.REFUSE),
+    plan_id_of=live_plan_id, is_expired=has_expired, period=open_period)
+
+decision = await guard.authorize_turn(tenant_id, contact, ctx=ctx)   # or QuotaExceededError
+```
+
+`plan_id_of` is asked on every turn, with `None` when the tenant has no subscription; an id the
+catalogue does not know runs on the fallback plan. A store is any object with `get`. The ledger
+answers `daily_spend_brl` and `daily_tokens` over the last 24 hours, and `usage.total` the period.
+
+1. The plan is the **floor** of every ceiling, resolved at each read. A tenant's or contact's own
+   value wins where the plan lets it, and only lowers a ceiling the plan fixed.
+2. The **token** ceilings are a share of the monthly quota and refuse.
+3. The **tenant's money** ceiling degrades first when `degrade_multiple` is above 1: the turn runs on
+   the cheapest models until `ceiling × multiple`, then it is refused. Every other limit refuses.
+4. The strictest crossed limit speaks. A limit that is waived for this turn (the quota of an exempt
+   tenant; a stopped plan or an empty quota on a maintenance turn) does not waive the others.
+
+**What cannot be checked is refused**, with an `UnverifiedReason`. An answer that is not a number
+(`None`, NaN, infinite, negative, a boolean, text) never passes, whatever the policy.
+
+`GuardPolicy` names every way to be less strict:
+
+| Option | Default | What the other value gives up |
+| --- | --- | --- |
+| `on_ledger_failure` | none, you choose | `ALLOW`: while the ledger is down there is no ceiling at all. |
+| `on_identity_failure` | `REFUSE` | `ALLOW`: a contact whose record failed may have no money ceiling for the turn. |
+| `on_unknown_tenant` | `REFUSE` | `ALLOW`: a turn of an unknown tenant runs with no ceiling. |
+| `raise_store_errors` | `False` | `True`: the exception of the tenant or subscription store reaches the caller, with its text. |
+| `lenient_records` | `False` | `True`: a mistyped ceiling counts as no ceiling. |
+| `zero_terms_mean_plan` | `False` | `True`: a negotiated zero is replaced by the plan's value. |
+| `clamp_excluded_spend` | `False` | `True`: an excluded amount larger than the total zeroes the spend. |
+| `waived_limit_hides_ceiling` | `False` | `True`: a waived limit also lifts the daily ceiling crossed on the same turn. |
+| `degrade_multiple` | `1.0` | Above 1: how far past its ceiling a tenant is still served. |
+| `highest_degrade_multiple` | `None` | Above `degrade_multiple`: a tenant's setting can stretch a ceiling its plan fixed. |
+
+It is a gate, not a reservation: turns authorized at the same instant read the same spend.
