@@ -1,8 +1,8 @@
 # Host Integration Guide
 
 How to wire `cogno-meter` into a real application. The library ships the
-**pricing + overage math** and the **subscription rules**; the host owns the **values
-and the persistence**. This is the human-facing companion to `examples/host_min.py`.
+**pricing + overage math**, the **subscription rules** and the **daily exchange rate**;
+the host owns the **values and the persistence**. This is the human-facing companion to `examples/host_min.py`.
 
 > TL;DR — feed `meter(...)` a period's `UsageRecord`s (tokens from cogno-synapse,
 > chars from cogno-vox), a `Plan`, and a `PriceBook`. It returns a `Bill`: what to
@@ -18,7 +18,8 @@ and the persistence**. This is the human-facing companion to `examples/host_min.
 | Price book resolution, per-modality cost, USD→currency, audio char×multiplier, overage math | **meter** |
 | Plan/allowance/overage-price **values**; price book **values** | **host** |
 | `Subscription` (shape, port, "is it live?"), `apply_billing_event` | **meter** |
-| Durable stores: the token ledger, the subscription rows; billing period boundaries | **host** |
+| `DailyFxRates`: the USD→BRL rate of a UTC day | **meter** |
+| Durable stores: the token ledger, the subscription rows, the daily rates; billing period boundaries | **host** |
 | Per-tenant model overrides, BYOK key storage, invoicing | **host** |
 
 The metering is pure (no I/O) and consumes plain `UsageRecord`s — it never imports
@@ -220,3 +221,26 @@ delayed invoice reactivates a canceled customer; with the second, an unmapped pr
 
 `granted_by` / `granted_at` mark a subscription that was given and not sold. They survive a plan
 update and end at the first real checkout.
+
+---
+
+## 7. The exchange rate of the day
+
+`pip install "cogno-meter[fx]"` brings `httpx`, which only the central bank lookup needs.
+
+Build ONE `DailyFxRates` per process, over a durable `FxRateStore` (`get(day)`, `put(day, rate,
+source=)`, `latest()`), and stamp `await fx.today()` on each usage row as you write it. A row then
+carries the rate that was true when the tokens were spent; reads just multiply. `Bill.provider_cost_brl`
+is the other shape — one `PriceBook.usd_brl_rate` over a whole period — and is wrong the moment the
+currency moves inside that period.
+
+`resolve(day)` and `probe()` also say where the rate came from. `cogno_meter.fx.LIVE_SOURCES` holds
+the sources that are a real quote; anything else is an estimate (`stale`, `fallback`) or a rate you
+pinned, and it keeps that name however many times it is read. Probe at start-up and be loud about an estimate: with the lookup blocked, every figure is
+converted at `fallback` forever, and nothing else looks wrong. Bound that probe with a timeout, and
+when it expires call `seed_fallback()` — otherwise the first metered request repeats the lookup that
+just hung.
+
+A zero, a negative number, NaN or infinity is not a rate. From the store or the bank it is refused with
+a WARNING and the next step answers; as `fallback` it raises `ValueError`, because nothing comes after
+it.

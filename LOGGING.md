@@ -20,9 +20,22 @@ contexto de tenant). Regras:
 O host anexa o handler (TenantFilter + JsonFormatter) ao root logger real;
 veja `cogno/core/logging.py` no host como referência.
 
-## Nota específica do cogno-meter
+## Notes specific to cogno-meter
 
-São **funções puras** (recebem dados, retornam `Bill`/custo). Não há WARNING
-(a decisão de bloquear por orçamento é do host) nem INFO por chamada (quem chama
-loga o resultado retornado). Apenas **DEBUG** para inspecionar o cálculo:
-resolução de modelo na tabela (exact/fuzzy/default) e custo por modalidade.
+The arithmetic is **pure** (data in, `Bill`/cost out): the caller logs the result, and what is logged
+here is DEBUG (rate resolution, cost per modality) plus a WARNING when the price book cannot price a
+model. The subscription rules log nothing.
+
+What reaches the network logs these, and **an exception is always logged by its class name, never by
+its text** — that text is written by somebody else (a remote server, a database driver) and may carry
+an address or a credential:
+
+| Event | Level | Fields | Meaning |
+| --- | --- | --- | --- |
+| `fx_ptax_ok` | INFO | `requested`, `quoted`, `rate` | the day's quote was fetched (once per day) |
+| `fx_ptax_error` | WARNING | `day`, `error` | the central bank could not be read |
+| `fx_ptax_unavailable` | WARNING | `reason` | the `fx` extra is not installed |
+| `fx_lookup_failed` | WARNING | `error` | a store or fetcher raised; the next step answers |
+| `fx_rate_refused` | WARNING | `step` | the store or the fetcher answered something that is not a rate; the next step answers |
+| `fx_stale_rate` | WARNING | `day`, `rate` | no quote for the day: the last known rate is used |
+| `fx_fallback_rate` | WARNING | `day`, `rate` | nothing known: the fixed rate is used |

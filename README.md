@@ -2,7 +2,7 @@
 
 **Usage metering + pricing/overage for the [Cogno](https://github.com/sudoers-ai/cogno-anima) cognitive pipeline** — cross-modality billable-token accounting against a plan allowance.
 
-`cogno-meter` turns raw usage (LLM/embedding **tokens** + STT/TTS **characters**) into a bill, and keeps the state that bill hangs on: the customer's subscription, and what a payment provider's event does to it. Zero dependencies and no I/O of its own — the host owns the plan values, the price book values and the durable stores. Adapted clean-room from the parent Cogno SaaS's `pricing` / `metering` / `db_billing`.
+`cogno-meter` turns raw usage (LLM/embedding **tokens** + STT/TTS **characters**) into a bill, and keeps the state that bill hangs on: the customer's subscription, and what a payment provider's event does to it, and the exchange rate of the day the usage happened. Zero dependencies in the base install; what reaches the network sits behind an extra — the host owns the plan values, the price book values and the durable stores. Adapted clean-room from the parent Cogno SaaS's `pricing` / `metering` / `db_billing`.
 
 > Status: **alpha** — the pricing + overage core and the unit suite are in place.
 
@@ -80,6 +80,27 @@ Answer both with an error, and tell a person. Persist the row's `bought_at`, `te
 `state_at`, and apply one event at a time for each customer; both are explained in
 [`docs/HOST_INTEGRATION.md`](docs/HOST_INTEGRATION.md).
 
+## The exchange rate of the day
+
+Provider cost is in USD and shown in BRL. Converting when somebody *reads* the figure restates
+history every time the rate moves, so `DailyFxRates` resolves **one rate per UTC day** for you to
+stamp on the usage row when you *write* it:
+
+```python
+from cogno_meter import DailyFxRates
+
+fx = DailyFxRates(fallback=5.0, store=my_rate_store)   # pip install "cogno-meter[fx]"
+rate = await fx.today()                                # stamp it on the row; reads multiply
+rate, source = await fx.probe()                        # at start-up: is this a real quote?
+```
+
+It asks, in order: the process cache, your `FxRateStore`, the Brazilian central bank's official
+closing rate (PTAX, free and keyless, walking back over weekends and holidays), the last rate ever
+stored, and finally `fallback`. No step raises, a value that is not a rate (zero, negative, NaN,
+infinite) is refused, and an estimate is still called one however many times it is read. `fallback` is
+required — the library does not guess an exchange rate — and `enabled=False` pins it, with no lookups
+at all.
+
 ## Boundary
 
 | Concern | Owner |
@@ -87,7 +108,9 @@ Answer both with an error, and tell a person. Persist the row's `bought_at`, `te
 | Price book resolution, per-modality cost, audio char×multiplier, overage math | **cogno-meter** |
 | Plan/allowance/overage-price values, price book values | **host** |
 | The subscription's shape and port, whether it is live, what a billing event does to it | **cogno-meter** |
-| Durable stores (the token ledger, the subscription rows), invoicing | **host** |
+| Which USD→BRL rate a day has | **cogno-meter** |
+| The fixed fallback rate, stamping the rate on each row | **host** |
+| Durable stores (the token ledger, the subscription rows, the daily rates), invoicing | **host** |
 | The webhook endpoint, who may open a checkout for whom | **host** |
 | Per-tenant model overrides, BYOK key storage | **host** |
 

@@ -8,11 +8,13 @@ still consume the allowance; audio is char-metered with a multiplier so it costs
 more. The real upstream **provider cost** is computed alongside, as transparency
 only (with BYOK the client pays the provider directly).
 
-Beside that arithmetic sits the customer's **subscription** and what a payment
-provider's event does to it (`subscriptions`, `billing_events`).
+Beside that arithmetic sit the customer's **subscription** and what a payment provider's
+event does to it (`subscriptions`, `billing_events`), and the **exchange rate** of the day
+the usage happened (`fx`).
 
-Zero dependencies, zero I/O of its own. The host owns every value — plans, prices — and
-the durable stores.
+Zero dependencies in the base install. The arithmetic and the subscription rules do no
+I/O; `fx` reaches the network, through a client imported lazily behind an extra. The host
+owns every value — plans, prices, the fixed exchange rate — and the durable stores.
 """
 
 from importlib.metadata import PackageNotFoundError
@@ -56,6 +58,12 @@ from cogno_meter.budget import (
     BudgetReason,
     BudgetVerdict,
     evaluate_budget,
+)
+from cogno_meter.fx import (
+    DailyFxRates,
+    FxRateStore,
+    InMemoryFxRateStore,
+    fetch_ptax,
 )
 from cogno_meter.subscriptions import (
     InMemorySubscriptionStore,
@@ -105,4 +113,9 @@ __all__ = [
     "EVENT_SUBSCRIPTION_UPDATED",
     "EVENT_SUBSCRIPTION_DELETED",
     "EVENT_IGNORED",
+    # the exchange rate of the day the usage happened
+    "DailyFxRates",
+    "FxRateStore",
+    "InMemoryFxRateStore",
+    "fetch_ptax",
 ]
