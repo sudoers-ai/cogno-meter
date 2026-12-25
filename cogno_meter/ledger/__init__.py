@@ -4,6 +4,18 @@ cogno_meter.ledger — the book of what was used: which company, how much, at wh
 Import it by its path: ``import cogno_meter.ledger``.
 """
 
+from cogno_meter.ledger.breakdown import (
+    GROUP_GRANULARITIES,
+    SPEND_GRANULARITIES,
+    TIME_GRANULARITIES,
+    IdentitySpend,
+    SpendBreakdown,
+    SpendGroup,
+    StageSpend,
+    StageUsage,
+    breakdown_events,
+    spend_order_key,
+)
 from cogno_meter.ledger.errors import REFUSALS, LedgerRefused, LedgerWriteError
 from cogno_meter.ledger.events import (
     MESSAGE_MODALITY,
@@ -39,4 +51,7 @@ __all__ = [
     "UsageEvent", "MeteredTurn", "StageCall", "PAID_CALL_MODALITY", "MESSAGE_MODALITY",
     "usage_from_context", "events_by_stage", "events_from_context", "price_event", "check_event",
     "absorbed_by_platform", "brl", "current_period", "previous_period",
+    # reports
+    "SPEND_GRANULARITIES", "TIME_GRANULARITIES", "GROUP_GRANULARITIES", "StageUsage", "StageSpend",
+    "IdentitySpend", "SpendGroup", "SpendBreakdown", "breakdown_events", "spend_order_key",
 ]
