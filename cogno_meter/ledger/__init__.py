@@ -32,6 +32,20 @@ from cogno_meter.ledger.events import (
     usage_from_context,
 )
 from cogno_meter.ledger.periods import current_period, previous_period
+from cogno_meter.ledger.profile import (
+    ACQUISITION_DATED,
+    ACQUISITION_UNDATED,
+    VALID_ACQUISITION_STATUS,
+    AcquisitionCost,
+    FinancialProfile,
+    RelationshipCost,
+    TotalCost,
+    acquisition_status,
+    build_financial_profile,
+    days_engaged,
+    is_excluded_identity,
+    parse_onboarded_at,
+)
 from cogno_meter.ledger.rules import (
     STAGE_KEY_CONVERSATION,
     STAGE_KEY_PREFIX,
@@ -90,4 +104,8 @@ __all__ = [
     "BUCKET_UNATTRIBUTED", "BUCKET_SYSTEM", "turn_skill_key", "skills_in_key", "SkillSpend",
     "SkillCostBreakdown", "skill_cost_breakdown", "TurnTools", "ToolOfferStat", "SkillOfferStat",
     "tool_offer_stats", "skill_offer_stats", "turn_tools_from_trace",
+    # one customer
+    "ACQUISITION_DATED", "ACQUISITION_UNDATED", "VALID_ACQUISITION_STATUS", "AcquisitionCost",
+    "RelationshipCost", "TotalCost", "FinancialProfile", "acquisition_status",
+    "build_financial_profile", "days_engaged", "is_excluded_identity", "parse_onboarded_at",
 ]
