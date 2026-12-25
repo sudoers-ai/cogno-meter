@@ -8,13 +8,15 @@ still consume the allowance; audio is char-metered with a multiplier so it costs
 more. The real upstream **provider cost** is computed alongside, as transparency
 only (with BYOK the client pays the provider directly).
 
-Beside that arithmetic sit the customer's **subscription** and what a payment provider's
-event does to it (`subscriptions`, `billing_events`), and the **exchange rate** of the day
-the usage happened (`fx`).
+Around that arithmetic sit the three things a bill needs to be true: the customer's
+**subscription** and what a payment provider's event does to it (`subscriptions`,
+`billing_events`), the **exchange rate** of the day the usage happened (`fx`), and a
+**payment-provider gateway** (`stripe_gateway`, imported by path).
 
 Zero dependencies in the base install. The arithmetic and the subscription rules do no
-I/O; `fx` reaches the network, through a client imported lazily behind an extra. The host
-owns every value — plans, prices, the fixed exchange rate — and the durable stores.
+I/O; the two modules that reach the network (`fx`, `stripe_gateway`) import their client
+lazily, behind an extra. The host owns every value — plans, prices, keys, price ids, the
+fixed exchange rate — and the durable stores.
 """
 
 from importlib.metadata import PackageNotFoundError

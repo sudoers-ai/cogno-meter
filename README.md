@@ -2,9 +2,15 @@
 
 **Usage metering + pricing/overage for the [Cogno](https://github.com/sudoers-ai/cogno-anima) cognitive pipeline** — cross-modality billable-token accounting against a plan allowance.
 
-`cogno-meter` turns raw usage (LLM/embedding **tokens** + STT/TTS **characters**) into a bill, and keeps the state that bill hangs on: the customer's subscription, and what a payment provider's event does to it, and the exchange rate of the day the usage happened. Zero dependencies in the base install; what reaches the network sits behind an extra — the host owns the plan values, the price book values and the durable stores. Adapted clean-room from the parent Cogno SaaS's `pricing` / `metering` / `db_billing`.
+`cogno-meter` turns raw usage (LLM/embedding **tokens** + STT/TTS **characters**) into a bill. It used to own that arithmetic alone; it now also owns what a bill needs around it:
 
-> Status: **alpha** — the pricing + overage core and the unit suite are in place.
+- the customer's **subscription** — its shape, its store port, whether it is live, and what a payment provider's event does to it;
+- the **exchange rate** of the day the usage happened;
+- the **gateway** to the payment provider.
+
+Zero dependencies in the base install: the two parts that reach the network import their client lazily, behind an extra. The host still owns every *value* — plans, price book, keys, price ids, the fixed exchange rate — and every durable store. The arithmetic was adapted clean-room from the parent Cogno SaaS's `pricing` / `metering` / `db_billing`.
+
+> Status: **alpha** — the core, the modules around it and the unit suite are in place.
 
 ## The billing model
 
@@ -80,6 +86,36 @@ Answer both with an error, and tell a person. Persist the row's `bought_at`, `te
 `state_at`, and apply one event at a time for each customer; both are explained in
 [`docs/HOST_INTEGRATION.md`](docs/HOST_INTEGRATION.md).
 
+## The payment gateway
+
+`StripeBillingGateway` is that adapter for Stripe — checkout, customer portal, webhook, and the
+one-off invoice item that collects an overage `Bill`:
+
+```python
+from cogno_meter.stripe_gateway import StripeBillingGateway     # pip install "cogno-meter[stripe]"
+
+gateway = StripeBillingGateway(
+    api_key=read_key,                        # a string, or a function asked before every call
+    webhook_secret=webhook_secret,
+    price_map={"team": team_price_id},       # {plan id: Stripe price id}
+    unknown_price_plan_id="starter",         # for a customer with no plan, at a price not in price_map
+    billing_page="https://app.example.com/billing",
+)
+url = await gateway.create_checkout("acme", "team")
+event = await gateway.verify_and_parse(body, signature)         # → apply_billing_event
+```
+
+Every setting is required: the library reads no environment variable and ships no key, price, plan
+or address. A plan is given by a checkout that sold a subscription, once nothing is owed on it — paid
+at once, paid days later by bank slip, or free for a trial — and while the subscription is live. An
+update records the status the provider reports, and an invoice pays up to the latest period among the
+subscription's own lines. The keywords that undo any of that are marked **UNSAFE** where they are documented.
+
+A failed call raises `PaymentProviderError` carrying the SDK's error **class and code** and never its
+text, which can hold a customer's data; `IdempotencyError` is the one refusal that must not be retried.
+Two-decimal currencies only: any other raises instead of charging a hundred times over. The limits of
+what it reads from a webhook are in [`docs/HOST_INTEGRATION.md`](docs/HOST_INTEGRATION.md).
+
 ## The exchange rate of the day
 
 Provider cost is in USD and shown in BRL. Converting when somebody *reads* the figure restates
@@ -109,8 +145,10 @@ at all.
 | Plan/allowance/overage-price values, price book values | **host** |
 | The subscription's shape and port, whether it is live, what a billing event does to it | **cogno-meter** |
 | Which USD→BRL rate a day has | **cogno-meter** |
+| Talking to the payment provider: checkout, portal, webhook signature, invoice item | **cogno-meter** |
+| The provider's keys, price ids, and which plan each one is | **host** |
 | The fixed fallback rate, stamping the rate on each row | **host** |
-| Durable stores (the token ledger, the subscription rows, the daily rates), invoicing | **host** |
+| Durable stores (the token ledger, the subscription rows, the daily rates), when a period is billed | **host** |
 | The webhook endpoint, who may open a checkout for whom | **host** |
 | Per-tenant model overrides, BYOK key storage | **host** |
 

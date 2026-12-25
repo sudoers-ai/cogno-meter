@@ -4,8 +4,8 @@ cogno_meter.billing_events — what a payment provider's event does to a subscri
 Three pieces, so the state logic is testable without any provider:
 
 * :class:`BillingEvent` — a webhook normalized to what the subscription needs;
-* :class:`BillingGateway` — the port a provider adapter implements: it only **verifies and
-  parses**;
+* :class:`BillingGateway` — the port a provider adapter implements
+  (:mod:`cogno_meter.stripe_gateway` is one): on the way in it only **verifies and parses**;
 * :func:`apply_billing_event` — applies the event to a
   :class:`~cogno_meter.subscriptions.SubscriptionStore`.
 

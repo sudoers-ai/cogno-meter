@@ -1,8 +1,8 @@
 # Host Integration Guide
 
 How to wire `cogno-meter` into a real application. The library ships the
-**pricing + overage math**, the **subscription rules** and the **daily exchange rate**;
-the host owns the **values and the persistence**. This is the human-facing companion to `examples/host_min.py`.
+**pricing + overage math**, the **subscription rules**, the **daily exchange rate** and a
+**payment-provider gateway**; the host owns the **values and the persistence**. This is the human-facing companion to `examples/host_min.py`.
 
 > TL;DR — feed `meter(...)` a period's `UsageRecord`s (tokens from cogno-synapse,
 > chars from cogno-vox), a `Plan`, and a `PriceBook`. It returns a `Bill`: what to
@@ -19,8 +19,10 @@ the host owns the **values and the persistence**. This is the human-facing compa
 | Plan/allowance/overage-price **values**; price book **values** | **host** |
 | `Subscription` (shape, port, "is it live?"), `apply_billing_event` | **meter** |
 | `DailyFxRates`: the USD→BRL rate of a UTC day | **meter** |
+| `StripeBillingGateway`: checkout, portal, webhook signature, invoice item | **meter** |
+| The provider's keys and price ids; the webhook endpoint; who may act for which tenant | **host** |
 | Durable stores: the token ledger, the subscription rows, the daily rates; billing period boundaries | **host** |
-| Per-tenant model overrides, BYOK key storage, invoicing | **host** |
+| Per-tenant model overrides, BYOK key storage, when a period is billed | **host** |
 
 The metering is pure (no I/O) and consumes plain `UsageRecord`s — it never imports
 `cogno-synapse` or `cogno-vox`.
@@ -244,3 +246,75 @@ just hung.
 A zero, a negative number, NaN or infinity is not a rate. From the store or the bank it is refused with
 a WARNING and the next step answers; as `fallback` it raises `ValueError`, because nothing comes after
 it.
+
+---
+
+## 8. The payment gateway
+
+`cogno_meter.stripe_gateway.StripeBillingGateway` implements `BillingGateway`
+(`pip install "cogno-meter[stripe]"`; importing the module does not need the SDK, calling it does).
+The five settings are required. `api_key` and `billing_page` may be functions, asked on every call,
+for a key that is rotated or an address that changes while the process runs.
+
+What is left to the host is authorization, and it cannot be skipped:
+
+* **Before a checkout or a portal**, check that the caller may act for that `tenant_id`.
+* **After `verify_checkout(session_id)`**, compare `event.tenant_id` with the caller's own tenant. A
+  session id is not a credential, and the event says whose checkout it really was.
+* **At the webhook endpoint**, cap the body before reading it — the signature is checked after — and
+  answer 400 when `verify_and_parse` raises; the provider sends the event again, for a few days. It raises
+  for a bad signature, for a checkout with nothing to pay that cannot be read back, and for a checkout
+  that was settled before its subscription was. Each is logged first as `stripe_webhook_refused`, which is
+  the only trace if the provider gives up. Watch that line: a request that is not the provider's shows
+  there too, as a `SignatureVerificationError`, and so does every event when the signing secret is wrong.
+
+A checkout returns the browser to `billing_page` with `?success=true&session_id=…`. Posting that id to
+`verify_checkout` applies the plan at once; the webhook then repeats the same event, harmlessly. The
+answer is `ignored` unless the session sold a subscription, nothing is owed on it, and the subscription
+is live when you ask.
+
+**Collecting an overage.** Claim the period in your own store first, then
+`create_invoice_item(..., idempotency_key="<something unique to tenant and period>")`. On
+`PaymentProviderError` release the claim and retry later with the same key. On `IdempotencyError` do
+**not**: the key was already used with a different amount, so the period was sent to be charged once,
+the provider will keep refusing this one, and a person has to decide. A currency whose smallest unit is
+not one hundredth (yen, won, dinar — the table is `MINOR_UNIT_DIGITS`) raises `ValueError` before
+anything is sent.
+
+**What it reads from a webhook.** Enable these on the endpoint; a payment method that takes days needs
+the second and third:
+
+| Stripe event | Becomes | Only when |
+| --- | --- | --- |
+| `checkout.session.completed` | `checkout_completed`, with the plan and the period read back from the subscription | the session sold a subscription, is `paid` or `no_payment_required`, and the subscription has not ended. Otherwise `ignored` |
+| `checkout.session.async_payment_succeeded` | the same as a paid `checkout.session.completed` | the session sold a subscription, and it has not ended. Otherwise `ignored` |
+| `checkout.session.async_payment_failed` | `ignored` | |
+| `invoice.paid` | `invoice_paid`, with the amount and the **latest** period end among the subscription's own lines | that end is in the future. An item somebody added moves no date, however long its period, and neither does a line that gives money back; prorations count on an invoice that has nothing else |
+| `invoice.payment_failed` | `payment_failed` | |
+| `customer.subscription.updated` | `subscription_updated`, with the status Stripe reports | `active` and `trialing` become `active`; `canceled` and `incomplete_expired` become `canceled`; every other word is money owed: `past_due` |
+| `customer.subscription.deleted` | `subscription_deleted` | |
+| anything else | `ignored` | |
+
+Every one of them carries when it happened and which subscription it is about, which is what
+`apply_billing_event` compares (section 6).
+
+* **"Completed" is not "paid".** With a delayed method (a bank slip) the checkout completes first and
+  gives nothing. The plan comes days later, with the event that says the payment cleared, or never.
+* **A settled checkout carries the subscription as it is when it is read.** `active` and `trialing` give
+  the plan; `incomplete` raises, because the payment is known a moment before the subscription changes;
+  one that has stopped being paid is recorded as `past_due`, which gives no service and lets the payment
+  that ends the debt find its customer.
+* **Nothing to pay.** A free trial, or a discount of the whole price, gives the plan for as long as the
+  subscription is live: up to the end of the trial, and on from there with the first paid invoice.
+* **An unknown price.** A checkout at a price outside `price_map`, or one that could not be read, never
+  touches the plan of a customer who has one: it ends as `UNKNOWN_PURCHASE`, and nothing is written.
+  `unknown_price_plan_id` is for a customer who has none. An update to such a price names no plan. All of
+  them carry `price_known=False`, and those that are written end as `UNKNOWN_PLAN`.
+* **A currency it cannot convert** leaves the event without an amount, with a WARNING. The payment
+  still counts.
+* **A long invoice.** Stripe puts only the first lines in the webhook. If the subscription's line is
+  not among them the invoice moves no date, and the update that comes with a renewal does.
+
+**The unsafe options.** `accept_unpaid_checkout=True` takes a completed checkout at its word, unpaid or
+not a subscription at all. `trust_event_status=False` does not read the subscription's status, neither on
+an update nor on a paid checkout. Pass neither unless your own code makes the check.

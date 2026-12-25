@@ -1,7 +1,7 @@
 [project]
 name = "cogno-meter"
 version = "0.1.1"
-description = "Usage metering + pricing/overage for the Cogno cognitive pipeline — cross-modality (LLM/embedding tokens + STT/TTS chars) billable-token accounting against a plan allowance"
+description = "Usage metering + pricing/overage for the Cogno cognitive pipeline — cross-modality (LLM/embedding tokens + STT/TTS chars) billable-token accounting against a plan allowance, with subscription state, a daily exchange rate and a payment gateway"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"
@@ -42,6 +42,8 @@ dev = [
 # The central bank's daily USD→BRL quote (`cogno_meter.fx.fetch_ptax`). Without it every day
 # resolves to an estimate, and says so in the log.
 fx = ["httpx>=0.24"]
+# The payment gateway (`cogno_meter.stripe_gateway`). Imported on the first call, not on import.
+stripe = ["stripe>=7.0"]
 
 [build-system]
 requires = ["setuptools>=77.0.3", "wheel"]

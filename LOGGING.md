@@ -39,3 +39,11 @@ an address or a credential:
 | `fx_rate_refused` | WARNING | `step` | the store or the fetcher answered something that is not a rate; the next step answers |
 | `fx_stale_rate` | WARNING | `day`, `rate` | no quote for the day: the last known rate is used |
 | `fx_fallback_rate` | WARNING | `day`, `rate` | nothing known: the fixed rate is used |
+| `stripe_price_unmapped` | WARNING | — | a checkout's price is not in `price_map` |
+| `stripe_checkout_ignored` | INFO | `reason` | a checkout gave no plan: `not_a_subscription`, `not_paid`, `payment_failed` (a delayed payment that never cleared), `subscription_not_live` (it ended, or the browser came back while it is not live) |
+| `stripe_currency_unsupported` | WARNING | `currency` | an event's amount is in a currency that is not converted; it is left out |
+| `stripe_webhook_refused` | WARNING | `operation`, `error`, `code` | a webhook is answered with an exception, so the provider sends it again for a few days. When it gives up, this is the only trace of the event. A request that is not the provider's is here too, as a `SignatureVerificationError` |
+| `stripe_plan_unresolved` | WARNING | `error` | a checkout's subscription, or its price, could not be read back |
+
+`PaymentProviderError` follows the same rule in what it **raises**: the SDK's class and code, with
+nothing chained to it.
