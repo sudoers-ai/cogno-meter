@@ -59,6 +59,15 @@ from cogno_meter.ledger.skills import (
     turn_skill_key,
     turn_tools_from_trace,
 )
+from cogno_meter.ledger.stores import (
+    InMemoryUsageEventStore,
+    InMemoryUsageStore,
+    UsageEventStore,
+    UsageStore,
+    aware,
+    like_prefix_pattern,
+    maintenance_exclusion_sql,
+)
 
 __all__ = [
     # what it reads by
@@ -70,6 +79,9 @@ __all__ = [
     "UsageEvent", "MeteredTurn", "StageCall", "PAID_CALL_MODALITY", "MESSAGE_MODALITY",
     "usage_from_context", "events_by_stage", "events_from_context", "price_event", "check_event",
     "absorbed_by_platform", "brl", "current_period", "previous_period",
+    # stores
+    "UsageStore", "UsageEventStore", "InMemoryUsageStore", "InMemoryUsageEventStore",
+    "maintenance_exclusion_sql", "like_prefix_pattern", "aware",
     # reports
     "SPEND_GRANULARITIES", "TIME_GRANULARITIES", "GROUP_GRANULARITIES", "StageUsage", "StageSpend",
     "IdentitySpend", "SpendGroup", "SpendBreakdown", "breakdown_events", "spend_order_key",
