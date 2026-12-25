@@ -9,6 +9,7 @@ and decides.
 | `ceilings` | The pre-turn gate: four daily ceilings, the monthly quota, the subscription, and the second limit past a crossed ceiling. |
 | `plans` | The shape of a plan, the daily token share, the catalogue lookup, the premium predicate. |
 | `overage` | The excess of a closed period as one invoice item, at most once. |
+| `group` | The group rooms that cost the most. |
 
 Yours: the plan values, the stores, the clock and the period, the texts people read, the payment
 provider, the list of exempt tenants.
@@ -92,3 +93,8 @@ process killed between the claim and the answer also leaves the claim, with no `
   `own_key_since` on. If the split cannot be read, nothing is charged.
 * The amount is rounded half-up to the cent once. `estimate_overage_brl` uses the same functions, so
   a screen and an invoice agree.
+
+## Group rooms
+
+`top_group_spend` ranks the rooms of a tenant. It overlaps any ranking by contact: never add the two.
+`measured: False` means the ledger did not answer, not that nothing was spent.

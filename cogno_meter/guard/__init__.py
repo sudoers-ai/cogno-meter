@@ -4,6 +4,7 @@
   and the subscription.
 * :mod:`~cogno_meter.guard.plans`: the shape of a plan and the catalogue lookup.
 * :mod:`~cogno_meter.guard.overage`: one invoice item per closed period, at most once.
+* :mod:`~cogno_meter.guard.group`: the group rooms that cost the most.
 
 The stores, the plan values, the texts and the clock are the deployment's, handed in as arguments.
 See ``docs/GUARD.md``.
@@ -35,6 +36,7 @@ from cogno_meter.guard.ceilings import (
     degrade_multiple,
     effective_daily_caps,
 )
+from cogno_meter.guard.group import top_group_spend
 from cogno_meter.guard.overage import (
     ChargeRejected,
     InvoiceItemGateway,
@@ -64,13 +66,14 @@ from cogno_meter.guard.plans import (
 
 __all__ = [
     "AUDIT_ACTIONS", "BudgetDecision", "BudgetGuard", "ChargeRejected", "DAILY_BUDGET_KEY",
-    "DEGRADABLE", "DEGRADED_ACTION", "DEGRADE_MULTIPLE_KEY", "DailyCap", "DailyCaps",
-    "DegradeBound", "GuardPolicy", "InvoiceItemGateway", "MonthlyUsage", "ON_THE_HOUSE_ACTION",
-    "OnFailure", "OriginLedgerUnavailable", "OverageBiller", "OverageCharge", "OverageMeter",
-    "OverageOutcome", "OverageStatus", "OverageUnsettled", "PeriodNotClosed", "PlanCatalogue",
-    "PlanDefinition", "QuotaExceededError", "SpendLedger", "TokenCapReason", "UNVERIFIED_ACTION",
-    "UnreadableValue", "UnverifiedReason", "default_text", "degrade_bound", "degrade_multiple",
+    "DEGRADABLE", "DEGRADED_ACTION", "DEGRADE_MULTIPLE_KEY", "DailyCap", "DailyCaps", "DegradeBound",
+    "GuardPolicy", "InvoiceItemGateway", "MonthlyUsage", "ON_THE_HOUSE_ACTION", "OnFailure",
+    "OriginLedgerUnavailable", "OverageBiller", "OverageCharge", "OverageMeter", "OverageOutcome",
+    "OverageStatus", "OverageUnsettled", "PeriodNotClosed", "PlanCatalogue", "PlanDefinition",
+    "QuotaExceededError", "SpendLedger", "TokenCapReason", "UNVERIFIED_ACTION", "UnreadableValue",
+    "UnverifiedReason", "default_text", "degrade_bound", "degrade_multiple",
     "discounted_overage_brl", "effective_daily_caps", "estimate_overage_brl",
     "is_premium_subscription", "overage_key", "overage_origin_split", "overage_split_tokens",
     "reconcile_origin_overage", "resolve_billing_terms", "runtime_limits", "token_cap",
+    "top_group_spend",
 ]

@@ -76,7 +76,7 @@ compares this table with the code, both ways.
 
 - A line never carries the text of an exception (only its class), a contact id (only the digest the
   deployment injects), a customer id, a room id, or a text somebody else wrote.
-- `ceilings` runs inside a request, where the host stamps the tenant on the record. The
+- `ceilings` and `group` run inside a request, where the host stamps the tenant on the record. The
   overage run walks many tenants outside any request, so its lines carry `tenant=` and `period=`.
 
 | Event | Level | When |
@@ -109,3 +109,4 @@ compares this table with the code, both ways.
 | `overage_tenant_failed` | WARNING | One tenant failed; the run went on. |
 | `overage_audit_failed` | WARNING | The audit sink raised after a charge. |
 | `overage_run_done` | INFO | The counts of a whole run. |
+| `billing_groups_read_failed` | WARNING | The room ranking could not be read. |
