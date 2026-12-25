@@ -209,6 +209,10 @@ A store that drops them still tells subscriptions apart and still keeps a cancel
 * A row you write yourself — a grant, a correction — should carry `terms_at` and `state_at`, or
   something from before it will overwrite it. Never a time that has not come: until it does, every
   answer is older than the row.
+* You MUST NOT write a courtesy over a subscription that is still live at the provider. The row keeps that
+  subscription's id, so its next event puts the subscription's plan and date over the courtesy's, and the
+  courtesy outlives the day it should end. End the subscription at the provider first, and write the
+  courtesy on a row with no `stripe_subscription_id`.
 * A subscription opened outside a checkout (in the provider's dashboard) is another subscription.
   Write its id on the row yourself; its events are then followed.
 * What the gateway reads is stamped with your clock. Keep the clocks of your servers synchronized: what
