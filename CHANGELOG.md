@@ -21,7 +21,8 @@
     nothing. The host answers both with an error.
   - `plans` is required too. With no catalog to take a limit from, it raises `ValueError` instead of
     writing `0`, which means "no limit".
-  - `accept_out_of_order` and `zero_limits_for_unknown_plan` undo those rules and are marked UNSAFE.
+  - `zero_limits_for_unknown_plan` undoes that last rule and is marked UNSAFE. No option turns the question
+    to the provider off.
 - **`DailyFxRates`** (`cogno_meter.fx`, extra `fx`): one USD→BRL rate per UTC day, to stamp on a usage
   row as it is written. The fixed fallback rate is required. An estimate is reported as one on every
   read, and a zero, negative, NaN or infinite rate is refused at every step.

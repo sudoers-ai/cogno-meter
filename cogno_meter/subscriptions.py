@@ -37,8 +37,8 @@ class Subscription:
     # Administrative grant marks: a REAL subscription given without charge. A non-empty
     # ``granted_by`` is what makes a grant distinguishable from a paid subscription a year later.
     # Both survive a plan change, by two DIFFERENT mechanisms, and only one of them is automatic:
-    #   * status-only events (invoice paid, payment failed, subscription deleted) build the new row
-    #     from the current one, so they carry the marks for free;
+    #   * the end of a subscription builds the new row from the current one, so it carries the marks for
+    #     free;
     #   * a plan update builds a FRESH row, so ``billing_events.apply_billing_event`` carries them
     #     forward explicitly.
     # A completed checkout also builds a fresh row and deliberately does NOT carry them: a real

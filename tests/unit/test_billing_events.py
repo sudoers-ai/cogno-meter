@@ -3,6 +3,7 @@ hand, and :class:`Agrees` is asked what is true now."""
 
 from __future__ import annotations
 
+import inspect
 import logging
 from dataclasses import replace
 
@@ -272,7 +273,6 @@ async def test_a_purchase_nobody_can_name_is_not_written_over_a_plan(has, bought
     outcome, after = await apply(purchase, row)
     assert outcome is UNSOLD and after == row
     assert not outcome.written and not outcome.ok
-    assert await apply(purchase, row, accept_out_of_order=True) == (UNSOLD, row)
 
 
 @pytest.mark.asyncio
@@ -734,34 +734,18 @@ async def test_an_update_naming_a_tenant_with_no_row_is_read_back_too():
     assert row.stripe_customer_id == "cus_7"
 
 
-@pytest.mark.asyncio
-async def test_the_unsafe_option_applies_whatever_arrives():
-    """What it costs, written down: each of these is a wrong row, and nobody was asked."""
-    canceled = ended(ROW, 3)
-    late, provider = said(EVENT_INVOICE_PAID, 2, expires_at="2030-01-09", amount_charged=4.0), Says(TRUTH)
-    outcome, row = await apply(late, canceled, accept_out_of_order=True, gateway=provider)
-    assert outcome == APPLIED and (row.status, row.expires_at, row.price_brl) == (
-        "active", "2030-01-09", 4.0)                                # reactivated
-    _, row = await apply(said(EVENT_PAYMENT_FAILED, 2), ROW, accept_out_of_order=True, gateway=provider)
-    assert row.status == "past_due" and provider.asked == []        # and cut, whatever was paid since
-    other = said(EVENT_SUBSCRIPTION_DELETED, 2, stripe_subscription_id="sub_old")
-    _, row = await apply(other, ROW, accept_out_of_order=True)
-    assert row.status == "canceled"                                 # the wrong one canceled
-    silent = said(EVENT_SUBSCRIPTION_UPDATED, 2, plan_id="gold")
-    _, row = await apply(silent, replace(ROW, status="past_due"), accept_out_of_order=True)
-    assert (row.status, row.bought_at, row.state_at) == ("active", "", "")
-    _, row = await apply(BOUGHT, ROW, accept_out_of_order=True)
-    assert (row.bought_at, row.terms_at, row.state_at) == ("", "", "")      # nothing left to compare
+def test_no_option_turns_the_question_off():
+    """Applied as they arrive, events cut who paid and serve who owes. There is one switch, and it is
+    about the limits of a plan the catalog lacks."""
+    assert set(inspect.signature(apply_billing_event).parameters) == {
+        "event", "subscriptions", "plans", "default_plan_id", "gateway", "zero_limits_for_unknown_plan"}
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("word", ["false", "true", 1, None])
-async def test_only_the_literal_true_arms_an_unsafe_option(word):
-    options = {"accept_out_of_order": word, "zero_limits_for_unknown_plan": word}
-    canceled = ended(ROW, 3)
-    assert await apply(said(EVENT_INVOICE_PAID, 9), canceled, **options) == (
-        BillingOutcome.SUBSCRIPTION_ENDED, canceled)
-    _, row = await apply(said(EVENT_SUBSCRIPTION_UPDATED, 9, plan_id="platinum"), ROW, **options)
+async def test_only_the_literal_true_arms_the_unsafe_option(word):
+    _, row = await apply(said(EVENT_SUBSCRIPTION_UPDATED, 9, plan_id="platinum"), ROW,
+                         zero_limits_for_unknown_plan=word)
     assert terms(row) == terms(ROW)
 
 

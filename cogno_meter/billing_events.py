@@ -13,8 +13,8 @@ Three pieces, so the state logic is testable without any provider:
 Plan limits come from the caller's catalog (``{plan_id: Plan}``). No plan id is built in.
 
 The defaults are the safe reading of an event: about the stored subscription, for what the provider
-says NOW and not for what the event said, never a limit nobody chose. The two keywords that undo that
-are marked UNSAFE.
+says NOW and not for what the event said, never a limit nobody chose. The one keyword that undoes the
+last of these is marked UNSAFE; nothing undoes the others.
 """
 
 from __future__ import annotations
@@ -268,7 +268,6 @@ def _terms_of_unknown_plan(event: BillingEvent, current: Optional[Subscription],
 async def apply_billing_event(event: BillingEvent, *, subscriptions: SubscriptionStore,
                               plans: Mapping[str, Plan], default_plan_id: str,
                               gateway: Optional[BillingGateway] = None,
-                              accept_out_of_order: bool = False,
                               zero_limits_for_unknown_plan: bool = False) -> BillingOutcome:
     """Apply a normalized event to the customer's subscription.
 
@@ -326,18 +325,10 @@ async def apply_billing_event(event: BillingEvent, *, subscriptions: Subscriptio
     One event at a time for each customer: this reads the row, asks the provider and then writes, so two
     that run together can undo each other.
 
-    Only the literal ``True`` arms either of these:
-
-    ``accept_out_of_order``
-        **UNSAFE.** Every event is applied as it arrives and nothing is read back, whatever
-        subscription it is about and however old it is: an invoice gives its own period, a failed
-        payment is ``past_due``, and an update that carries no status is recorded as active. A delayed
-        invoice then reactivates a canceled customer, and the end of an old subscription cancels
-        the one being paid for. For a caller that already orders and filters its events.
     ``zero_limits_for_unknown_plan``
-        **UNSAFE.** A plan the catalog does not know is recorded as it came, with limits of ``0``.
-        ``evaluate_budget`` reads that as "no limit", so an unmapped price gives unlimited usage.
-        For a caller that never reads limits from the row.
+        **UNSAFE**, and armed only by the literal ``True``. A plan the catalog does not know is
+        recorded as it came, with limits of ``0``. ``evaluate_budget`` reads that as "no limit", so an
+        unmapped price gives unlimited usage. For a caller that never reads limits from the row.
     """
     if event.type not in _KINDS:
         return BillingOutcome.IGNORED
@@ -352,25 +343,23 @@ async def apply_billing_event(event: BillingEvent, *, subscriptions: Subscriptio
     if not tenant_id or (current is None and event.type not in _SNAPSHOTS):
         return BillingOutcome.UNKNOWN_CUSTOMER
 
-    in_order = accept_out_of_order is not True
     kept = current                  # what a silent event leaves as it was
-    if in_order and current is not None:
+    if current is not None:
         refusal = _refusal(event, current)
         if refusal is not None:
             return refusal
         if _is_purchase(event, current):
             kept = None             # the previous subscription's period is not the new one's
-    if in_order and _is_hearsay(event):
+    if _is_hearsay(event):
         if not event.stripe_subscription_id:
             return BillingOutcome.OTHER_SUBSCRIPTION        # an invoice for a one-off sale, usually
         now = await _read_back(event, gateway, current.state_at if current is not None else "")
         if now is None:
             return BillingOutcome.NOT_READ_BACK
         event = now
-    when = (event.read_at or event.occurred_at) if in_order else ""
-    known_since = kept if in_order else None
+    when = event.read_at or event.occurred_at
     # the row, when it already holds news from after this event
-    newer = known_since if known_since and _older(when, known_since.state_at) else None
+    newer = kept if kept is not None and _older(when, kept.state_at) else None
 
     if event.type in _SNAPSHOTS:
         known = event.price_known and event.plan_id in plans
@@ -402,14 +391,13 @@ async def apply_billing_event(event: BillingEvent, *, subscriptions: Subscriptio
         # marks would drift apart.
         granted_by, granted_at = ((current.granted_by, current.granted_at)
                                   if is_update and current is not None else ("", ""))
-        kept_status = known_since.status if is_update and known_since is not None else "active"
+        kept_status = kept.status if is_update and kept is not None else "active"
         # `bought_at` and `terms_at` are about plans that were NAMED. A purchase nobody could name does
         # not make an earlier one, delivered after it, old news; and it is named when it is told again.
         # An update, or a named checkout told again, does not move the purchase.
-        bought_at = current.bought_at if in_order and current is not None else ""
+        bought_at = current.bought_at if current is not None else ""
         if known and not is_update:
-            bought_at = (known_since.bought_at if known_since and known_since.terms_at else "") or (
-                event.occurred_at if in_order else "")
+            bought_at = (kept.bought_at if kept and kept.terms_at else "") or event.occurred_at
         await subscriptions.put(Subscription(
             tenant_id=tenant_id, **f, status=event.status or kept_status,
             expires_at=event.expires_at or (kept.expires_at if kept else ""),
@@ -419,23 +407,13 @@ async def apply_billing_event(event: BillingEvent, *, subscriptions: Subscriptio
                 current.stripe_subscription_id if current else ""),
             granted_by=granted_by, granted_at=granted_at,
             bought_at=bought_at,
-            terms_at=(when if known else "") or (known_since.terms_at if known_since else ""),
-            state_at=when or (known_since.state_at if known_since else "")))
+            terms_at=(when if known else "") or (kept.terms_at if kept else ""),
+            state_at=when or (kept.state_at if kept else "")))
         return outcome
 
-    assert current is not None          # the other kinds never create a row (checked above)
-    if event.type == EVENT_INVOICE_PAID:
-        # A renewal or proration invoice carries the real amount of this period — keep the recorded
-        # price in step with it, else it drifts back to the first checkout's.
-        changed = replace(
-            current, status="active", expires_at=event.expires_at or current.expires_at,
-            cancel_at_period_end=False,
-            price_brl=event.amount_charged if event.amount_charged > 0 else current.price_brl)
-    elif event.type == EVENT_PAYMENT_FAILED:
-        changed = replace(current, status="past_due")
-    else:
-        changed = replace(current, status="canceled", plan_id=default_plan_id,
-                          cancel_at_period_end=False)
+    # What is left is the end of the subscription: an invoice was read back above, into an update.
+    assert current is not None          # and an end never creates a row (checked above)
+    changed = replace(current, status="canceled", plan_id=default_plan_id, cancel_at_period_end=False)
     if when and newer is None:
         changed = replace(changed, state_at=when)
     await subscriptions.put(changed)

@@ -265,10 +265,9 @@ limit", so none is ever made up: when the plan is unknown, the customer has no t
 `default_plan_id` is not in the catalog either, `apply_billing_event` raises `ValueError` and writes
 nothing. Put the default plan there.
 
-**The unsafe options.** `accept_out_of_order=True` skips the comparison and the question, and
-`zero_limits_for_unknown_plan=True` writes an unknown plan with limits of `0`. They exist for a host
-that already does both jobs itself, and that is the only reason to pass them: with the first, a
-delayed invoice reactivates a canceled customer; with the second, an unmapped price is unlimited usage.
+**The unsafe option.** `zero_limits_for_unknown_plan=True` writes an unknown plan with limits of `0`,
+which `evaluate_budget` reads as unlimited usage. Pass it only if you never read limits from the row.
+Nothing turns off the question to the provider.
 
 `granted_by` / `granted_at` mark a subscription that was given and not sold. They survive a plan
 update and end at the first real checkout.

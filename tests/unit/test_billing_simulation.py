@@ -3,7 +3,7 @@
 :class:`Life` is that provider and one customer: it knows which subscriptions exist, at which price, and
 whether each is live. Its events arrive late, twice and out of order, some of its answers fail, and an
 event answered with an error comes again for three days. The host does what ``docs/HOST_INTEGRATION.md``
-asks, and nothing more. Whenever no event is left to deliver, the plan in force is compared with the
+asks, and nothing more. Whenever no event is left to deliver, and at the end of every life, the plan in force is compared with the
 truth in BOTH directions, because a rule that closes one is the easiest way to open the other; so is
 the day it is paid through.
 """
@@ -82,6 +82,13 @@ class Life:
             if done is not None:
                 await done
             await self.compare()
+        # and then whatever is still on its way arrives, in its order, while nothing else happens
+        while self.agenda:
+            _, _, what, args = heappop(self.agenda)
+            if what == self.deliver:
+                await what(*args)
+        assert not self.undelivered
+        await self.compare()
         return self.wrong
 
     # ── what the provider answers, and what it sends ──────────────────────────────────────
@@ -329,7 +336,7 @@ async def lives(seeds) -> "tuple[Counter, dict]":
 
 def test_nobody_has_less_or_more_than_they_pay_for(monkeypatch):
     monkeypatch.setitem(sys.modules, "stripe", ModuleType("stripe"))
-    wrong, stories = asyncio.run(lives(range(300)))
+    wrong, stories = asyncio.run(lives(range(1_000)))
     for word, told in stories.items():
         print(word, *min((story for _, story in told), key=len), sep="\n    ")
     assert not wrong
