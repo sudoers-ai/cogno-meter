@@ -60,7 +60,7 @@ class Provider:
 
     # ── what it answers, and what it sends ────────────────────────────────────────────────
 
-    def read(self, sub_id: str) -> dict:
+    def read(self, sub_id: str, **options) -> dict:
         if self.rng.random() < self.unread:
             raise ConnectionError("somebody else's text")
         return self.now()

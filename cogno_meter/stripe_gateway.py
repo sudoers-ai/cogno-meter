@@ -22,16 +22,23 @@ It talks to Stripe and normalizes what comes back into a
   one whose smallest unit is not a hundredth (:data:`MINOR_UNIT_DIGITS`) is refused: charged like
   the others, 500 yen would be sent as 50 000.
 
-The SDK is synchronous, so each call blocks the event loop for as long as Stripe takes to answer.
+The SDK is synchronous. What is READ from Stripe is asked in a thread, once and with no retry, and has
+:data:`ANSWER_WITHIN` seconds: a provider that says nothing holds neither the event loop nor the event for
+longer. The calls that OPEN something (a checkout, the portal, an invoice item) still block the event loop
+for as long as the SDK waits.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
+from concurrent.futures import Future
+from contextvars import copy_context
 from datetime import datetime, timezone
 from decimal import ROUND_HALF_UP, Decimal
+from threading import Thread
 from typing import Any, Callable, Mapping, NoReturn, Optional, Union
 
 from cogno_meter._numbers import usable_number
@@ -50,6 +57,10 @@ logger = logging.getLogger("cogno_meter.stripe_gateway")
 #: A setting given once, or a function asked on every call — for a key that is rotated or an
 #: address that changes while the process runs.
 Setting = Union[str, Callable[[], str]]
+
+#: How many seconds Stripe has to answer everything ONE call of this module reads from it. The SDK alone
+#: waits 80 for each try, and tries three times.
+ANSWER_WITHIN = 10.0
 
 #: Currencies whose smallest unit is NOT one hundredth, and how many decimals each has (ISO 4217;
 #: MGA as Stripe counts it). Any code absent from this table is converted at 100 to 1.
@@ -83,8 +94,9 @@ class PaymentProviderError(RuntimeError):
     ``code`` its machine code when it has one. Never the provider's message: ``str()`` of this
     error is safe to log and to return to a caller.
 
-    One ``error`` is this module's own: ``SubscriptionNotLive``, with ``incomplete`` as its ``code``,
-    for a checkout that was settled before its subscription was.
+    Two are this module's own: ``TimeoutError``, for a question that had no answer within
+    :data:`ANSWER_WITHIN`; and ``SubscriptionNotLive``, with ``incomplete`` as its ``code``, for a checkout
+    that was settled before its subscription was.
     """
 
     def __init__(self, operation: str, error: str, code: str = "") -> None:
@@ -123,6 +135,36 @@ def _ask(operation: str, call: Callable[..., Any], *args: Any, **kwargs: Any) ->
     except Exception as exc:            # noqa: BLE001 — every SDK failure becomes ours
         failure = exc
     _raise_failure(operation, failure)
+
+
+class _Questions:
+    """What one call of the gateway asks Stripe: every answer has to come within :data:`ANSWER_WITHIN`
+    seconds of the first question."""
+
+    def __init__(self, api_key: str) -> None:
+        # Sent with each question: the SDK's global one may be another gateway's by the time it is used.
+        self._options = {"api_key": api_key, "max_network_retries": 0}
+        self._until = asyncio.get_running_loop().time() + ANSWER_WITHIN
+
+    async def ask(self, operation: str, retrieve: Callable[..., Any], named: Any) -> Any:
+        answer: "Future[Any]" = Future()
+        answer.set_running_or_notify_cancel()       # nobody can cancel it: a late answer has a place to go
+
+        def question() -> None:
+            try:
+                answer.set_result(retrieve(named, **self._options))
+            except BaseException as exc:            # noqa: BLE001 — raised where it is awaited
+                answer.set_exception(exc)
+
+        try:
+            # A thread of its own, and a daemon: one that is never answered takes no place in the pool the
+            # rest of the process uses, and does not hold the process when it ends.
+            Thread(target=copy_context().run, args=(question,), name="stripe-question", daemon=True).start()
+            return await asyncio.wait_for(asyncio.wrap_future(answer),
+                                          self._until - asyncio.get_running_loop().time())
+        except Exception as exc:                    # noqa: BLE001 — every SDK failure becomes ours
+            failure = exc
+        _raise_failure(operation, failure)
 
 
 def _iso(ts: Optional[int]) -> str:
@@ -270,7 +312,8 @@ class StripeBillingGateway:
         if not key:
             raise RuntimeError("the Stripe secret key is not configured")
         # The SDK keeps its key in a module global. Setting it before each call, with no `await` in
-        # between, is what lets two gateways with different keys share one event loop.
+        # between, is what lets two gateways with different keys share one event loop. What is read
+        # from a thread carries its own (`_Questions`).
         stripe.api_key = key
         return stripe
 
@@ -311,14 +354,14 @@ class StripeBillingGateway:
         ``trialing``). The caller must still compare ``event.tenant_id`` with who is asking: a
         session id is not a credential."""
         stripe = self._sdk()
-        asked = self._just_now()
-        session = _ask("verify_checkout", stripe.checkout.Session.retrieve, session_id)
+        asked, stripe_says = self._just_now(), _Questions(stripe.api_key)
+        session = await stripe_says.ask("verify_checkout", stripe.checkout.Session.retrieve, session_id)
         payment = _field(session, "payment_status")
         refusal = _gives_no_plan(session, payment)
         if refusal:
             return self._ignored_checkout(refusal)
-        sub = _ask("verify_checkout", stripe.Subscription.retrieve,
-                   _field(session, "subscription"))
+        sub = await stripe_says.ask("verify_checkout", stripe.Subscription.retrieve,
+                                    _field(session, "subscription"))
         if self._must_be_live(payment) and _status_word(_field(sub, "status")) != "active":
             return self._ignored_checkout("subscription_not_live")
         price = self._price(sub)
@@ -343,11 +386,12 @@ class StripeBillingGateway:
 
         ``read_at`` is when it was ASKED: a change made while Stripe answers is not in the answer. A price
         outside ``price_map`` names no plan (``price_known=False``). :class:`PaymentProviderError` when
-        Stripe does not answer, logged first."""
+        Stripe does not answer within :data:`ANSWER_WITHIN`, logged first."""
         stripe = self._sdk()
         asked = self._just_now()
         try:
-            sub = _ask("read_subscription", stripe.Subscription.retrieve, subscription_id)
+            sub = await _Questions(stripe.api_key).ask(
+                "read_subscription", stripe.Subscription.retrieve, subscription_id)
         except PaymentProviderError as exc:
             logger.warning("event=stripe_subscription_unread error=%s code=%s", exc.error, exc.code)
             raise
@@ -435,7 +479,7 @@ class StripeBillingGateway:
         out by an exception is logged first, because when Stripe gives up nothing else is left of the
         event."""
         try:
-            return self._read_webhook(payload, signature)
+            return await self._read_webhook(payload, signature)
         except Exception as exc:            # noqa: BLE001 — logged by class, and raised as it came
             said = exc if isinstance(exc, PaymentProviderError) else PaymentProviderError(
                 "read_webhook", type(exc).__name__)
@@ -443,25 +487,25 @@ class StripeBillingGateway:
                            said.operation, said.error, said.code)
             raise
 
-    def _read_webhook(self, payload: bytes, signature: str) -> BillingEvent:
+    async def _read_webhook(self, payload: bytes, signature: str) -> BillingEvent:
         if not self._webhook_secret:
             raise RuntimeError("the Stripe webhook secret is not configured")
         stripe = self._sdk()
         _ask("verify_webhook", stripe.Webhook.construct_event,
              payload, signature, self._webhook_secret)
-        return self._normalize(json.loads(payload), stripe)
+        return await self._normalize(json.loads(payload), stripe)
 
-    def _normalize(self, event: dict, stripe: Any) -> BillingEvent:
+    async def _normalize(self, event: dict, stripe: Any) -> BillingEvent:
         etype = event.get("type")
         obj = event.get("data", {}).get("object", {})
         cust = obj.get("customer") or ""
         created = event.get("created")
         at = _iso(created if isinstance(created, int) else None)
         if etype == "checkout.session.completed":
-            return self._checkout_settled(obj, cust, at, stripe, obj.get("payment_status"))
+            return await self._checkout_settled(obj, cust, at, stripe, obj.get("payment_status"))
         # A delayed method (a bank slip) completes the checkout first and settles it days later.
         if etype == "checkout.session.async_payment_succeeded":
-            return self._checkout_settled(obj, cust, at, stripe, "paid")
+            return await self._checkout_settled(obj, cust, at, stripe, "paid")
         if etype == "checkout.session.async_payment_failed":
             return self._ignored_checkout("payment_failed")
         if etype == "invoice.paid":
@@ -513,8 +557,8 @@ class StripeBillingGateway:
                 ends.append((whole, end))
         return _iso(max(ends)[1] if ends else None)
 
-    def _checkout_settled(self, session: Mapping[str, Any], customer: str, at: str, stripe: Any,
-                          payment: Any) -> BillingEvent:
+    async def _checkout_settled(self, session: Mapping[str, Any], customer: str, at: str, stripe: Any,
+                                payment: Any) -> BillingEvent:
         """A checkout Stripe calls finished. ``payment`` says whether anything is owed on it.
 
         Only a checkout says whose a subscription is, so a settled one is not dropped while that
@@ -531,7 +575,7 @@ class StripeBillingGateway:
             if refusal:
                 return self._ignored_checkout(refusal)
         asked = self._just_now()
-        sub = self._read_back(sub_id, stripe, payment)
+        sub = await self._read_back(sub_id, stripe, payment)
         status, expires_at = "active", ""
         if sub is not None and self._must_be_live(payment):
             now = _field(sub, "status")
@@ -556,7 +600,7 @@ class StripeBillingGateway:
         return self._now().replace(microsecond=0).isoformat()
 
     @staticmethod
-    def _read_back(sub_id: str, stripe: Any, payment: Any) -> Any:
+    async def _read_back(sub_id: str, stripe: Any, payment: Any) -> Any:
         """The subscription a checkout created, because the webhook carries neither its plan, its
         period nor its status.
 
@@ -566,7 +610,8 @@ class StripeBillingGateway:
         if not sub_id:
             return None
         try:
-            return _ask("read_subscription", stripe.Subscription.retrieve, sub_id)
+            return await _Questions(stripe.api_key).ask(
+                "read_subscription", stripe.Subscription.retrieve, sub_id)
         except PaymentProviderError as exc:
             if payment != "paid":
                 raise

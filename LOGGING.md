@@ -41,7 +41,7 @@ an address or a credential:
 | `fx_stale_rate` | WARNING | `day`, `rate` | no quote for the day: the last known rate is used |
 | `fx_fallback_rate` | WARNING | `day`, `rate` | nothing known: the fixed rate is used |
 | `billing_event_not_read_back` | WARNING | `kind`, `reason` | an event was not applied and has to come again (`NOT_READ_BACK`). `reason` is `no_gateway`, `unusable_answer`, `older_answer` (older than the row), or the class of the exception. No id is logged. Count it: while it lasts, no renewal is recorded |
-| `stripe_subscription_unread` | WARNING | `error`, `code` | Stripe did not answer what a subscription is now: the SDK's class and code |
+| `stripe_subscription_unread` | WARNING | `error`, `code` | Stripe did not answer what a subscription is now: the SDK's class and code, or `TimeoutError` when it said nothing for ten seconds |
 | `stripe_price_unmapped` | WARNING | — | a checkout's price is not in `price_map` |
 | `stripe_checkout_ignored` | INFO | `reason` | a checkout gave no plan: `not_a_subscription`, `not_paid`, `payment_failed` (a delayed payment that never cleared), `subscription_not_live` (it ended, or the browser came back while it is not live) |
 | `stripe_currency_unsupported` | WARNING | `currency` | an event's amount is in a currency that is not converted; it is left out |

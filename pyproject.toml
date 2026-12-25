@@ -42,8 +42,9 @@ dev = [
 # The central bank's daily USD→BRL quote (`cogno_meter.fx.fetch_ptax`). Without it every day
 # resolves to an estimate, and says so in the log.
 fx = ["httpx>=0.24"]
-# The payment gateway (`cogno_meter.stripe_gateway`). Imported on the first call, not on import.
-stripe = ["stripe>=7.0"]
+# The payment gateway (`cogno_meter.stripe_gateway`). Imported on the first call, not on import. An older
+# SDK may take `max_network_retries`, given with one question, for a parameter of Stripe's.
+stripe = ["stripe>=15.1"]
 
 [build-system]
 requires = ["setuptools>=77.0.3", "wheel"]

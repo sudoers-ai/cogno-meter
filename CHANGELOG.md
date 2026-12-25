@@ -36,6 +36,9 @@
     signature, a subscription that cannot be read, a payment that cleared before its subscription changed.
   - `read_subscription` answers the subscription's status, plan, period and pending cancellation as Stripe
     has them now, stamped with the time it asked. An invoice too long for its webhook changes nothing.
+  - A provider that says nothing holds an event for ten seconds and no more (`ANSWER_WITHIN`). What is read
+    is asked once, in a thread, with the key of its own gateway; the failure is a `TimeoutError` in
+    `PaymentProviderError`, and the event is never taken for applied.
   - An invoice's event carries the latest period end among the subscription's own lines, when that is in
     the future; an item somebody added pays for no time, and neither does a credit.
   - Currencies whose smallest unit is not one hundredth are refused (`MINOR_UNIT_DIGITS`).

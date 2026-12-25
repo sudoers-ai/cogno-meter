@@ -188,7 +188,8 @@ If you write your own `BillingGateway`, its `read_subscription(subscription_id)`
   `cancel_at_period_end`;
 * put in `read_at` the time it ASKED, taken before the call, with its offset;
 * say `price_known=False` when it cannot name the plan. The plan the customer has then stays;
-* raise when the provider does not answer. Never guess, and never answer from memory.
+* raise when the provider does not answer, and say so within ten seconds, retries included: the lock
+  below is held meanwhile. Never guess, and never answer from memory.
 
 An answer of another type, about another subscription, with another status, with no `read_at`, or older
 than the row is not used: it is a `NOT_READ_BACK` too. An update that already has a `read_at` was read
@@ -234,7 +235,7 @@ async def receive(event):
 ```
 
 The row is read again inside the call, under the lock, and so is the subscription: the last to ask is the
-last to write. The lock lasts as long as the provider takes to answer. Lock the tenant and not the
+last to write. `StripeBillingGateway` gives the provider ten seconds, so the lock lasts no longer. Lock the tenant and not the
 provider's customer, because a checkout opened without `customer_id` creates a new one. An `asyncio.Lock`
 serves one process; with more, take the lock in the database, on the tenant's id — locking the row does
 not cover the first checkout, when there is no row yet.
@@ -303,6 +304,14 @@ it.
 (`pip install "cogno-meter[stripe]"`; importing the module does not need the SDK, calling it does).
 The five settings are required. `api_key` and `billing_page` may be functions, asked on every call,
 for a key that is rotated or an address that changes while the process runs.
+
+**A provider that says nothing.** What one call reads from Stripe has ten seconds in all (`ANSWER_WITHIN`)
+and is asked once, with no retry, in a thread of its own: the event loop goes on meanwhile. After that it
+is a `PaymentProviderError` whose `error` is `TimeoutError`, and the event ends in an answer that makes it
+come again: `NOT_READ_BACK` for an invoice or an update, and for a checkout the exception itself or the
+outcome of a price that could not be read. Never answer 200 to one of these. `create_checkout`,
+`create_portal` and `create_invoice_item` are not bounded here: they block the event loop for as long as
+the SDK waits, 80 seconds for each of three tries unless you give the SDK a client with another timeout.
 
 What is left to the host is authorization, and it cannot be skipped:
 

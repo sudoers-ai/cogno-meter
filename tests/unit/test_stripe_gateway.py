@@ -874,7 +874,8 @@ async def test_a_subscription_is_read_back_whole(sdk):
         EVENT_SUBSCRIPTION_UPDATED, customer_id="cus_1", stripe_subscription_id="sub_1", plan_id="silver",
         status="active", expires_at=END_ISO, cancel_at_period_end=True, amount_charged=10.0,
         read_at=NOW_ISO)
-    assert sdk.calls == [("subscription.retrieve", ("sub_1",), {}, "key-1")]
+    assert sdk.calls == [("subscription.retrieve", ("sub_1",),
+                          {"api_key": "key-1", "max_network_retries": 0}, "key-1")]
 
 
 @pytest.mark.asyncio
@@ -922,7 +923,7 @@ async def test_what_is_read_is_as_old_as_the_question(sdk):
     clock = {"now": NOW}
 
     def slow(answer):
-        def call(*args):
+        def call(*args, **options):
             clock["now"] += timedelta(seconds=30)
             return answer
         return call

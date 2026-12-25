@@ -256,7 +256,7 @@ async def test_customer_lifecycle(monkeypatch, path):
     sdk.Webhook = SimpleNamespace(construct_event=lambda body, signature, secret: None)
     monkeypatch.setitem(sys.modules, "stripe", sdk)
     store, seen, truth = InMemorySubscriptionStore(), [], {}
-    sdk.Subscription = SimpleNamespace(retrieve=lambda sub_id: truth[sub_id])
+    sdk.Subscription = SimpleNamespace(retrieve=lambda sub_id, **options: truth[sub_id])
     for day, (kind, obj, readable, *happened), *_ in PATHS[path]:
         now = moment(day)
         if readable is not None or not happened:

@@ -58,7 +58,7 @@ class Life:
         sdk.Webhook = SimpleNamespace(construct_event=lambda body, signature, secret: None)
         sdk.Subscription = SimpleNamespace(retrieve=self.read)
         sdk.checkout = SimpleNamespace(Session=SimpleNamespace(
-            retrieve=lambda session_id: self.session(self.subs[session_id])))
+            retrieve=lambda session_id, **options: self.session(self.subs[session_id])))
         self.gateway = StripeBillingGateway(
             api_key="key-1", webhook_secret="secret-1", price_map=PRICES, unknown_price_plan_id="starter",
             billing_page="https://panel.example.com", now=self.clock)
@@ -93,7 +93,7 @@ class Life:
 
     # ── what the provider answers, and what it sends ──────────────────────────────────────
 
-    def read(self, sub_id: str) -> dict:
+    def read(self, sub_id: str, **options) -> dict:
         if self.rng.random() < 0.15:
             raise ConnectionError("somebody else's text")
         return self.subscription(self.subs[sub_id])
