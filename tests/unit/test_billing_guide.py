@@ -11,6 +11,7 @@ from textwrap import dedent
 import pytest
 
 from cogno_meter import (
+    EVENT_INVOICE_PAID,
     EVENT_SUBSCRIPTION_UPDATED,
     BillingEvent,
     InMemorySubscriptionStore,
@@ -61,3 +62,17 @@ async def test_the_guides_check_refuses_every_courtesy_an_event_would_undo(row, 
     if not refused:
         courtesy = replace(courtesy, stripe_subscription_id="")                 # as the guide says to write it
     assert (await after_an_update(courtesy) != courtesy) is refused
+
+
+@pytest.mark.asyncio
+async def test_the_guide_names_both_ids_an_event_needs_to_find_its_row():
+    invoice = BillingEvent(EVENT_INVOICE_PAID, customer_id="cus_1", stripe_subscription_id="sub_1")
+    found = {}
+    for column in ("stripe_customer_id", "stripe_subscription_id"):
+        store = InMemorySubscriptionStore({"acme": replace(SOLD, **{column: ""})})
+        found[column] = (await apply_billing_event(
+            invoice, subscriptions=store, plans=PLANS, default_plan_id="starter")).value
+        assert f"`{column}`" in GUIDE
+    assert found["stripe_customer_id"] == "unknown_customer"
+    # and with no subscription on it, the row follows whichever the customer has
+    assert found["stripe_subscription_id"] == "not_read_back"

@@ -208,6 +208,11 @@ put in order what was read:
 
 A store that drops them still tells subscriptions apart and still keeps a canceled one canceled.
 
+Two more columns are how an event finds its row, and it takes BOTH: `stripe_customer_id`, because after the
+checkout an event names only the provider's customer, and `stripe_subscription_id`, which says whether it is
+about the subscription you follow. On a row that has only the second, every invoice and every update is an
+`UNKNOWN_CUSTOMER`.
+
 * A row you write yourself — a grant, a correction — should carry `terms_at` and `state_at`, or
   something from before it will overwrite it. Never a time that has not come: until it does, every
   answer is older than the row.
@@ -225,7 +230,7 @@ A store that drops them still tells subscriptions apart and still keeps a cancel
   End the subscription at the provider first, wait until the row says `canceled`, and then write the
   courtesy on a row with no `stripe_subscription_id`.
 * A subscription opened outside a checkout (in the provider's dashboard) is another subscription.
-  Write its id on the row yourself; its events are then followed.
+  Write its id on the row yourself, and its customer's id with it; its events are then followed.
 * What the gateway reads is stamped with your clock. Keep the clocks of your servers synchronized: what
   a slow one reads looks older than what a fast one wrote, and has to come again.
 
