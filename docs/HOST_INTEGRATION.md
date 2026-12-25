@@ -213,7 +213,16 @@ A store that drops them still tells subscriptions apart and still keeps a cancel
   answer is older than the row.
 * You MUST NOT write a courtesy over a subscription that is still live at the provider. The row keeps that
   subscription's id, so its next event puts the subscription's plan and date over the courtesy's, and the
-  courtesy outlives the day it should end. End the subscription at the provider first, and write the
+  courtesy outlives the day it should end. The library does not see that write, so your application has to
+  refuse it. Under the customer's lock, read the row and ask exactly this; the date does not matter, because
+  a subscription whose payment is late is still live:
+
+  ```python
+  def courtesy_refused(row):
+      return row is not None and bool(row.stripe_subscription_id) and row.status != "canceled"
+  ```
+
+  End the subscription at the provider first, wait until the row says `canceled`, and then write the
   courtesy on a row with no `stripe_subscription_id`.
 * A subscription opened outside a checkout (in the provider's dashboard) is another subscription.
   Write its id on the row yourself; its events are then followed.
