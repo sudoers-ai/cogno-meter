@@ -1,5 +1,40 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Subscriptions** (`cogno_meter.subscriptions`, `cogno_meter.billing_events`): the row, the store
+  port, one definition of "live" (status AND period), and `apply_billing_event`. The charter widens:
+  the library owns the subscription's shape and rules; `default_plan_id` is required.
+  - An event is compared with the row before it is applied. One about another subscription neither
+    cancels nor reactivates, an older one does not overwrite a newer state, and only a new checkout
+    brings a canceled customer back. The row keeps three times for it (`bought_at`, `terms_at`,
+    `state_at`), which a durable store must persist.
+  - The answer is a `BillingOutcome`, true for `APPLIED` alone. A plan nobody can name — not in the
+    catalog, or at a price the gateway could not name or read — never replaces the one the customer has:
+    a change to one is an `UNKNOWN_PLAN`, and a purchase of one is an `UNKNOWN_PURCHASE`, which writes
+    nothing. The host answers both with an error.
+  - `plans` is required too. With no catalog to take a limit from, it raises `ValueError` instead of
+    writing `0`, which means "no limit".
+  - `accept_out_of_order` and `zero_limits_for_unknown_plan` undo those rules and are marked UNSAFE.
+- **`DailyFxRates`** (`cogno_meter.fx`, extra `fx`): one USD→BRL rate per UTC day, to stamp on a usage
+  row as it is written. The fixed fallback rate is required. An estimate is reported as one on every
+  read, and a zero, negative, NaN or infinite rate is refused at every step.
+- **`StripeBillingGateway`** (`cogno_meter.stripe_gateway`, extra `stripe`): checkout, portal, webhook
+  and invoice item. Every setting is a required argument; a failed call raises `PaymentProviderError`
+  with the SDK's error class and code, never its text.
+  - A checkout gives a plan only when it sold a subscription, nothing is owed on it and the subscription
+    is live at the provider, both in the webhook and in `verify_checkout`. A payment that clears days
+    later (a bank slip) gives it then; a free trial and a discount of the whole price give it at once.
+  - A webhook the provider has to send again raises, and is logged first (`stripe_webhook_refused`): a bad
+    signature, a subscription that cannot be read, a payment that cleared before its subscription changed.
+  - An update records the status the provider reports. An invoice pays up to the latest period end among
+    the subscription's own lines, when that is in the future; an item somebody added pays for no time, and
+    neither does a credit.
+  - Currencies whose smallest unit is not one hundredth are refused (`MINOR_UNIT_DIGITS`).
+  - `accept_unpaid_checkout=True` and `trust_event_status=False` undo the checks and are marked UNSAFE.
+
 ## 0.1.1 — 2026-11-06 — release to PyPI of the changes merged since 0.1.0
 
 - fix(pricing): o chão que nunca podia disparar — o livro guarda o nome NU, e o que ninguém sabe cobrar passa a ser NOMEADO (#18)
