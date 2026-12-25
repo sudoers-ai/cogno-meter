@@ -176,8 +176,7 @@ changed. The engine asks the provider what the subscription is NOW, and writes t
   ever applied: each is a `NOT_READ_BACK`, and customers who pay run out at the end of the period.
 * You MUST answer `NOT_READ_BACK` with an error. The row is as it was: on the event's word alone a
   customer who paid could be cut, and one who owes could be served. The provider sends it again, for a
-  few days. After an outage longer than that, ask for each row that ran out, under the same lock:
-  `apply_billing_event(await gateway.read_subscription(row.stripe_subscription_id), ...)`.
+  few days, and after that it is gone: see *After an outage*, below.
 
 If you write your own `BillingGateway`, its `read_subscription(subscription_id)` MUST:
 
@@ -239,6 +238,41 @@ last to write. `StripeBillingGateway` gives the provider ten seconds, so the loc
 provider's customer, because a checkout opened without `customer_id` creates a new one. An `asyncio.Lock`
 serves one process; with more, take the lock in the database, on the tenant's id — locking the row does
 not cover the first checkout, when there is no row yet.
+
+**After an outage.** The provider gives an event up after a few days, and nothing else will say what was in
+it. When your endpoint has been down, or answering with errors, ask again for EVERY subscription that is not
+canceled. Do not choose the rows by their date: one paid for until next year may be of a payment that was
+refused since, and one that ran out last week may have been cut by a bill that is paid by now.
+
+```python
+from dataclasses import replace
+
+from cogno_meter import BillingOutcome, apply_billing_event
+from cogno_meter.stripe_gateway import PaymentProviderError
+
+async def sweep(rows):                          # EVERY row of your table, whatever its date or status
+    unread = []
+    for row in rows:
+        if not row.stripe_subscription_id or row.status == "canceled":
+            continue                            # nothing at the provider to ask about
+        async with customer_lock(row.tenant_id):
+            try:
+                now = await gateway.read_subscription(row.stripe_subscription_id)
+            except PaymentProviderError:
+                unread.append(row)
+                continue
+            outcome = await apply_billing_event(
+                replace(now, tenant_id=row.tenant_id), subscriptions=store, plans=plans,
+                default_plan_id="starter", gateway=gateway)
+        if outcome is BillingOutcome.UNKNOWN_PLAN:
+            tell_a_person(row.tenant_id, outcome)
+    return unread                               # not asked yet: sweep these again until there is none
+```
+
+It costs one question for each subscription, and changes nothing where nothing was lost, so it can also run
+every day. What it cannot find is a checkout that was lost: that customer has no row, or has the row of an
+earlier subscription. The provider's dashboard lists the events it could not deliver. Send the checkouts
+among them again (`checkout.session.*`), and then sweep.
 
 **One subscription for each customer.** A checkout always opens a NEW subscription. A customer who goes
 through one while another is live pays for both. The row follows the newer one, so when that one ends
