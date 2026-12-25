@@ -2,7 +2,7 @@
 
 **Usage metering + pricing/overage for the [Cogno](https://github.com/sudoers-ai/cogno-anima) cognitive pipeline** — cross-modality billable-token accounting against a plan allowance.
 
-`cogno-meter` turns raw usage (LLM/embedding **tokens** + STT/TTS **characters**) into a bill. Pure code, zero dependencies, zero I/O — the host owns the plan values, the price book values, the accumulated-usage persistence, and invoicing. Adapted clean-room from the parent Cogno SaaS's `pricing` / `metering` / `db_billing`.
+`cogno-meter` turns raw usage (LLM/embedding **tokens** + STT/TTS **characters**) into a bill, and keeps the state that bill hangs on: the customer's subscription, and what a payment provider's event does to it. Zero dependencies and no I/O of its own — the host owns the plan values, the price book values and the durable stores. Adapted clean-room from the parent Cogno SaaS's `pricing` / `metering` / `db_billing`.
 
 > Status: **alpha** — the pricing + overage core and the unit suite are in place.
 
@@ -44,13 +44,51 @@ bill = meter(records, plan=plan, book=book)
 
 `PriceBook` resolves a model's rate by exact match → fuzzy version-prefix → provider `_default` (self-hosted = 0), and converts USD→currency. The lib ships an **illustrative** seed (`DEFAULT_RATES`); a host injects its own via `PriceBook.from_mapping(...)` (load your YAML/JSON/DB and pass a plain mapping — no YAML dependency here). Units: LLM/embedding USD per 1M tokens, STT USD per minute, TTS USD per 1M characters.
 
+## Subscriptions, and what a payment event does to one
+
+A `Plan` is a catalog entry; a `Subscription` is one customer's instance of it — status, period, the
+provider's ids. The library owns the row's shape, the `SubscriptionStore` port (with an in-memory
+adapter) and **one definition of "live"**, because the `status` column alone does not answer it: only
+a provider event changes that column, so a period that simply ran out stays `active` forever.
+
+```python
+from cogno_meter import (BillingEvent, EVENT_CHECKOUT_COMPLETED, InMemorySubscriptionStore,
+                         apply_billing_event, effective_status, live_plan_id)
+
+plans = {"team": Plan(name="Team", monthly_token_limit=2_000_000, overage_price=1.0, base_price=50.0),
+         "starter": Plan(name="Starter", monthly_token_limit=50_000, overage_price=0.0)}
+store = InMemorySubscriptionStore()                  # yours is durable; the port has three methods
+
+event = BillingEvent(EVENT_CHECKOUT_COMPLETED, tenant_id="acme", plan_id="team")
+await apply_billing_event(event, subscriptions=store, plans=plans, default_plan_id="starter")
+
+sub = await store.get("acme")
+live_plan_id(sub, default_plan_id="starter")         # "team" while it is live, "starter" after
+effective_status(sub)                                # what to SHOW: "expired" once the period ended
+```
+
+`default_plan_id` is the plan of a customer who has none. It is required and has no default: only
+your catalog knows its name. A `BillingGateway` adapter turns a provider's webhook into the
+`BillingEvent`; `apply_billing_event` knows no provider, so the state logic is testable without one.
+
+Webhooks arrive late, twice and out of order, so every event is compared with the row first: one about
+another subscription changes nothing, one older than what the row knows does not overwrite it, and only
+a new checkout brings a canceled customer back. The answer is a `BillingOutcome`, true for an event
+applied whole and for nothing else. A plan nobody can name never replaces the one the customer has: a
+change to one is an `UNKNOWN_PLAN`, and a purchase of one is an `UNKNOWN_PURCHASE`, written nowhere.
+Answer both with an error, and tell a person. Persist the row's `bought_at`, `terms_at` and
+`state_at`, and apply one event at a time for each customer; both are explained in
+[`docs/HOST_INTEGRATION.md`](docs/HOST_INTEGRATION.md).
+
 ## Boundary
 
 | Concern | Owner |
 | --- | --- |
 | Price book resolution, per-modality cost, audio char×multiplier, overage math | **cogno-meter** |
 | Plan/allowance/overage-price values, price book values | **host** |
-| Accumulated-usage persistence (the token ledger), invoicing, Stripe | **host** |
+| The subscription's shape and port, whether it is live, what a billing event does to it | **cogno-meter** |
+| Durable stores (the token ledger, the subscription rows), invoicing | **host** |
+| The webhook endpoint, who may open a checkout for whom | **host** |
 | Per-tenant model overrides, BYOK key storage | **host** |
 
 `meter` consumes usage produced by `cogno-synapse` (tokens) and `cogno-vox` (audio chars); it never imports them — usage is handed in as plain `UsageRecord`s.

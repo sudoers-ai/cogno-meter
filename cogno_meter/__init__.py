@@ -8,9 +8,11 @@ still consume the allowance; audio is char-metered with a multiplier so it costs
 more. The real upstream **provider cost** is computed alongside, as transparency
 only (with BYOK the client pays the provider directly).
 
-Pure code, zero dependencies, zero I/O: the host owns the plan values, the price
-book values, the accumulated-usage persistence, and invoicing. Adapted from the
-parent cogno's pricing/metering/billing.
+Beside that arithmetic sits the customer's **subscription** and what a payment
+provider's event does to it (`subscriptions`, `billing_events`).
+
+Zero dependencies, zero I/O of its own. The host owns every value — plans, prices — and
+the durable stores.
 """
 
 from importlib.metadata import PackageNotFoundError
@@ -35,6 +37,18 @@ from cogno_meter.billing import (
     total_billable_tokens,
     total_provider_cost_usd,
 )
+from cogno_meter.billing_events import (
+    EVENT_CHECKOUT_COMPLETED,
+    EVENT_IGNORED,
+    EVENT_INVOICE_PAID,
+    EVENT_PAYMENT_FAILED,
+    EVENT_SUBSCRIPTION_DELETED,
+    EVENT_SUBSCRIPTION_UPDATED,
+    BillingEvent,
+    BillingGateway,
+    BillingOutcome,
+    apply_billing_event,
+)
 from cogno_meter.budget import (
     BLOCKING_STATUSES,
     WARN_THRESHOLD,
@@ -42,6 +56,15 @@ from cogno_meter.budget import (
     BudgetReason,
     BudgetVerdict,
     evaluate_budget,
+)
+from cogno_meter.subscriptions import (
+    InMemorySubscriptionStore,
+    Subscription,
+    SubscriptionStore,
+    effective_status,
+    live_plan_id,
+    subscription_active,
+    subscription_expired,
 )
 
 __all__ = [
@@ -63,4 +86,23 @@ __all__ = [
     "BudgetReason",
     "BLOCKING_STATUSES",
     "WARN_THRESHOLD",
+    # subscriptions: the row, the port, and what "live" means
+    "Subscription",
+    "SubscriptionStore",
+    "InMemorySubscriptionStore",
+    "subscription_active",
+    "subscription_expired",
+    "live_plan_id",
+    "effective_status",
+    # what a payment provider's event does to one
+    "BillingEvent",
+    "BillingGateway",
+    "BillingOutcome",
+    "apply_billing_event",
+    "EVENT_CHECKOUT_COMPLETED",
+    "EVENT_INVOICE_PAID",
+    "EVENT_PAYMENT_FAILED",
+    "EVENT_SUBSCRIPTION_UPDATED",
+    "EVENT_SUBSCRIPTION_DELETED",
+    "EVENT_IGNORED",
 ]
