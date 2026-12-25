@@ -1,5 +1,62 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Subscriptions** (`cogno_meter.subscriptions`, `cogno_meter.billing_events`): the row, the store
+  port, one definition of "live" (status AND period), and `apply_billing_event`. The charter widens:
+  the library owns the subscription's shape and rules; `default_plan_id` is required.
+  - The order of webhooks is not trusted. An invoice, paid or failed, and an update are only the news that
+    something changed: `apply_billing_event` asks `BillingGateway.read_subscription` what the subscription
+    is now and writes that. An old bill paid late neither shortens nor cuts what was bought since, and
+    paying the older of two bills gives nothing. With no `gateway=`, or no usable answer, nothing is
+    written: `NOT_READ_BACK`, a WARNING (`billing_event_not_read_back`), and the host answers with an error.
+  - An event about another subscription neither cancels nor reactivates, older facts do not overwrite a
+    newer state, and only a new checkout brings a canceled customer back. The row keeps three times for it
+    (`bought_at`, `terms_at`, `state_at`), which a durable store must persist.
+  - The answer is a `BillingOutcome`, true for `APPLIED` alone. A plan nobody can name — not in the
+    catalog, or at a price the gateway could not name or read — never replaces the one the customer has:
+    a change to one is an `UNKNOWN_PLAN`, and a purchase of one is an `UNKNOWN_PURCHASE`, which writes
+    nothing. The host answers both with an error.
+  - An invoice paid for a subscription that is canceled gives nothing, and says so: `PAID_BUT_ENDED`.
+  - `plans` is required too. With no catalog to take a limit from, it raises `ValueError` instead of
+    writing `0`, which means "no limit".
+  - `zero_limits_for_unknown_plan` undoes that last rule and is marked UNSAFE. No option turns the question
+    to the provider off.
+  - The guide has the sweep to run after an outage: every subscription that is not canceled is asked for
+    again, whatever its date.
+  - The guide ends with what a host has to have in place before it takes real payments.
+- **`DailyFxRates`** (`cogno_meter.fx`, extra `fx`): one USD→BRL rate per UTC day, to stamp on a usage
+  row as it is written. The fixed fallback rate is required. An estimate is reported as one on every
+  read, and a zero, negative, NaN or infinite rate is refused at every step.
+- **`StripeBillingGateway`** (`cogno_meter.stripe_gateway`, extra `stripe`): checkout, portal, webhook
+  and invoice item. Every setting is a required argument; a failed call raises `PaymentProviderError`
+  with the SDK's error class and code, never its text.
+  - A checkout gives a plan only when it sold a subscription, nothing is owed on it and the subscription
+    is live at the provider, both in the webhook and in `verify_checkout`. A payment that clears days
+    later (a bank slip) gives it then; a free trial and a discount of the whole price give it at once.
+  - A webhook the provider has to send again raises, and is logged first (`stripe_webhook_refused`): a bad
+    signature, a subscription that cannot be read, a payment that cleared before its subscription changed.
+  - `read_subscription` answers the subscription's status, plan, period and pending cancellation as Stripe
+    has them now, stamped with the time it asked. An invoice too long for its webhook changes nothing.
+  - A provider that says nothing holds an event for ten seconds and no more (`ANSWER_WITHIN`). What is read
+    is asked once, in a thread, with the key of its own gateway; the failure is a `TimeoutError` in
+    `PaymentProviderError`, and the event is never taken for applied.
+  - An invoice's event carries the latest period end among the subscription's own lines, when that is in
+    the future; an item somebody added pays for no time, and neither does a credit.
+  - Currencies whose smallest unit is not one hundredth are refused (`MINOR_UNIT_DIGITS`).
+  - `accept_unpaid_checkout=True` and `trust_event_status=False` undo the checks and are marked UNSAFE.
+
+### Changed
+
+- **A damaged number no longer decides a limit or a charge.** NaN, an infinity, a negative, a boolean and
+  numeric text raise `ValueError`, naming the field, in `evaluate_budget`, `compute_bill`, `meter`,
+  `PriceBook` (when it is built), its per-record costs and token counts, and `create_invoice_item`.
+  Before, NaN was under every ceiling and a negative count was a credit.
+  - `evaluate_budget` can raise now. A budget below zero is refused instead of read as "no limit": pass
+    `None` or `0`. A spend or a usage of `None` means "not measured", accepted only where no ceiling is set.
+
 ## 0.1.1 — 2026-11-06 — release to PyPI of the changes merged since 0.1.0
 
 - fix(pricing): o chão que nunca podia disparar — o livro guarda o nome NU, e o que ninguém sabe cobrar passa a ser NOMEADO (#18)

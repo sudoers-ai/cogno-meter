@@ -15,6 +15,7 @@ from __future__ import annotations
 import logging
 from typing import Iterable
 
+from cogno_meter._numbers import usable_number
 from cogno_meter.pricing import PriceBook
 from cogno_meter.types import Bill, Plan, UsageRecord
 
@@ -38,25 +39,36 @@ def compute_bill(
     provider_cost_usd: float,
     book: PriceBook,
 ) -> Bill:
-    """Apply the plan's allowance + per-million overage to a period's totals."""
-    overage_tokens = max(0, billable_tokens - plan.monthly_token_limit)
-    overage_cost = (overage_tokens / 1_000_000) * plan.overage_price
-    total = plan.base_price + overage_cost
+    """Apply the plan's allowance + per-million overage to a period's totals.
+
+    Every number is a measurement or a price, so NaN, an infinity, a negative, a boolean, text and
+    ``None`` raise ``ValueError``, naming the field: there is no bill to be made of them. The
+    maximum below would turn most of them into "no overage"."""
+    billable_tokens = usable_number(billable_tokens, "billable_tokens")
+    provider_cost_usd = usable_number(provider_cost_usd, "provider_cost_usd")
+    usd_brl_rate = usable_number(book.usd_brl_rate, "usd_brl_rate")
+    allowance = usable_number(plan.monthly_token_limit, "monthly_token_limit")
+    overage_price = usable_number(plan.overage_price, "overage_price")
+    base_price = usable_number(plan.base_price, "base_price")
+
+    overage_tokens = max(0, billable_tokens - allowance)
+    overage_cost = (overage_tokens / 1_000_000) * overage_price
+    total = usable_number(base_price + overage_cost, "total")
     logger.debug(
         "event=compute_bill total_tokens=%d allowance=%d overage_tokens=%d "
         "overage_cost=%.6f total=%.6f provider_cost_usd=%.6f",
-        billable_tokens, plan.monthly_token_limit, overage_tokens,
+        billable_tokens, allowance, overage_tokens,
         overage_cost, total, provider_cost_usd,
     )
     return Bill(
         total_tokens=billable_tokens,
-        allowance=plan.monthly_token_limit,
+        allowance=allowance,
         overage_tokens=overage_tokens,
         overage_cost=round(overage_cost, 6),
-        base_price=plan.base_price,
+        base_price=base_price,
         total=round(total, 6),
         provider_cost_usd=round(provider_cost_usd, 6),
-        provider_cost_brl=round(provider_cost_usd * book.usd_brl_rate, 6),
+        provider_cost_brl=round(provider_cost_usd * usd_brl_rate, 6),
     )
 
 

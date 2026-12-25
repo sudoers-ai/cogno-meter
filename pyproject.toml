@@ -1,7 +1,7 @@
 [project]
 name = "cogno-meter"
 version = "0.1.1"
-description = "Usage metering + pricing/overage for the Cogno cognitive pipeline — cross-modality (LLM/embedding tokens + STT/TTS chars) billable-token accounting against a plan allowance"
+description = "Usage metering + pricing/overage for the Cogno cognitive pipeline — cross-modality (LLM/embedding tokens + STT/TTS chars) billable-token accounting against a plan allowance, with subscription state, a daily exchange rate and a payment gateway"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "Apache-2.0"
@@ -21,8 +21,9 @@ classifiers = [
     "Operating System :: OS Independent",
     "Typing :: Typed",
 ]
-# Pure code: no third-party runtime dependency. The host loads its pricing config
-# (YAML/JSON/DB) and hands a plain mapping to PriceBook.from_mapping.
+# No third-party runtime dependency in the base install: what needs one is imported lazily, behind
+# an extra below. The host loads its pricing config (YAML/JSON/DB) and hands a plain mapping to
+# PriceBook.from_mapping.
 dependencies = []
 
 [project.urls]
@@ -38,6 +39,12 @@ dev = [
     "ruff>=0.5",
     "mypy>=1.8",
 ]
+# The central bank's daily USD→BRL quote (`cogno_meter.fx.fetch_ptax`). Without it every day
+# resolves to an estimate, and says so in the log.
+fx = ["httpx>=0.24"]
+# The payment gateway (`cogno_meter.stripe_gateway`). Imported on the first call, not on import. An older
+# SDK may take `max_network_retries`, given with one question, for a parameter of Stripe's.
+stripe = ["stripe>=15.1"]
 
 [build-system]
 requires = ["setuptools>=77.0.3", "wheel"]
