@@ -26,6 +26,7 @@
     to the provider off.
   - The guide has the sweep to run after an outage: every subscription that is not canceled is asked for
     again, whatever its date.
+  - The guide ends with what a host has to have in place before it takes real payments.
 - **`DailyFxRates`** (`cogno_meter.fx`, extra `fx`): one USD→BRL rate per UTC day, to stamp on a usage
   row as it is written. The fixed fallback rate is required. An estimate is reported as one on every
   read, and a zero, negative, NaN or infinite rate is refused at every step.

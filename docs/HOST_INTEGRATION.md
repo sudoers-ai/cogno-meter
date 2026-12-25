@@ -428,3 +428,28 @@ update says beyond that is not what the row gets: `apply_billing_event` asks `re
 not a subscription at all. `trust_event_status=False` does not read the subscription's status, neither in
 an update as it was sent nor on a paid checkout; `read_subscription` always does. Pass neither unless your
 own code makes the check.
+---
+
+## 9. Before you take real payments
+
+The library decides what an event does to a row. The six below are yours, and nothing fails while one is
+missing: a customer is cut, served for nothing or charged twice, and nobody hears of it.
+
+1. **The question and the answer.** `gateway=` is passed on every call. The endpoint answers with an error
+   whenever the table in section 6 says so, and a person is told where it says so. Something watches
+   `billing_event_not_read_back` and `stripe_webhook_refused`.
+2. **The lock and the columns.** One lock per customer, shared by every process, is held around the whole
+   call. The store keeps `bought_at`, `terms_at` and `state_at`, and both of the provider's ids.
+3. **The sweep and the grace.** `sweep` runs after an outage, over every row. You decided how long a
+   customer is still served after `expires_at` while the renewal is on its way: with no grace, a webhook
+   that is an hour late cuts somebody who paid.
+4. **One subscription for each customer.** A customer with a live subscription is sent to the portal and not
+   to a checkout. The portal offers only prices that are in `price_map`. A courtesy over a live subscription
+   is refused.
+5. **The age of an idempotency key.** Stripe may forget a key once it is 24 hours old. Until then, retry
+   an invoice item with the same key. After that the same key charges again, so look first at whether the
+   item is already on the customer's account.
+6. **A rehearsal in the provider's test mode**, of what generated events cannot prove: a bank slip that clears
+   days later and one that never does, a change of plan with an invoice still open, a refund, a dispute. The
+   library reacts to neither of the last two. The plan stays until the subscription is ended, so decide who
+   ends it.
