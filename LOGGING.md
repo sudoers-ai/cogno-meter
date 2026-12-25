@@ -76,7 +76,8 @@ compares this table with the code, both ways.
 
 - A line never carries the text of an exception (only its class), a contact id (only the digest the
   deployment injects), a customer id, a room id, or a text somebody else wrote.
-- The gate runs inside a request, where the host stamps the tenant on the record.
+- `ceilings` runs inside a request, where the host stamps the tenant on the record. The
+  overage run walks many tenants outside any request, so its lines carry `tenant=` and `period=`.
 
 | Event | Level | When |
 | --- | --- | --- |
@@ -94,3 +95,17 @@ compares this table with the code, both ways.
 | `budget_warn` | WARNING | A ceiling or the quota is 80% spent. |
 | `budget_audit_failed` | WARNING | The audit sink raised. |
 | `budget_hook_failed` | WARNING | An injected function raised or answered blank; `hook` names it. |
+| `overage_skip_platform_tenant` | INFO | An exempt tenant was not billed. |
+| `overage_skip_no_customer` | WARNING | A billable tenant has no customer at the provider. |
+| `overage_skip_no_allowance` | WARNING | A priced contract states no allowance, so nothing was billed. |
+| `overage_origin_reconcile` | INFO, WARNING | The two ledgers disagree; WARNING when the split is impossible. |
+| `overage_origin_unavailable` | ERROR | The split by key could not be read; the period was not charged. |
+| `overage_dry_run` | INFO | What a charge would be; nothing was charged or claimed. |
+| `overage_already_billed` | INFO | The claim was taken before. |
+| `overage_billed` | INFO | An invoice item was created. |
+| `overage_charge_failed` | ERROR | A charge failed and the period was given back. |
+| `overage_unsettled` | ERROR | A charge has an unknown outcome. The claim stays until somebody looks it up. |
+| `overage_idempotency_conflict` | ERROR | The provider holds this key with other parameters. |
+| `overage_tenant_failed` | WARNING | One tenant failed; the run went on. |
+| `overage_audit_failed` | WARNING | The audit sink raised after a charge. |
+| `overage_run_done` | INFO | The counts of a whole run. |

@@ -8,6 +8,7 @@ and decides.
 | --- | --- |
 | `ceilings` | The pre-turn gate: four daily ceilings, the monthly quota, the subscription, and the second limit past a crossed ceiling. |
 | `plans` | The shape of a plan, the daily token share, the catalogue lookup, the premium predicate. |
+| `overage` | The excess of a closed period as one invoice item, at most once. |
 
 Yours: the plan values, the stores, the clock and the period, the texts people read, the payment
 provider, the list of exempt tenants.
@@ -56,3 +57,38 @@ answers `daily_spend_brl` and `daily_tokens` over the last 24 hours, and `usage.
 | `highest_degrade_multiple` | `None` | Above `degrade_multiple`: a tenant's setting can stretch a ceiling its plan fixed. |
 
 It is a gate, not a reservation: turns authorized at the same instant read the same spend.
+
+## Overage
+
+```python
+biller = OverageBiller(
+    meter, subscriptions, gateway, plan_of=plan_of, customer_of=customer_of,
+    closed_period=last_closed_period, exempt=platform_tenants, currency="eur",
+    charge=True)                       # omitted: a rehearsal, nothing is charged or claimed
+result = await biller.bill_all(tenant_ids)
+```
+
+**At most one charge per `(tenant, period)`.** The claim is one conditional write in your store,
+taken before the provider is called, and it is given back only when nothing was created:
+
+| What the gateway did | The claim | The run |
+| --- | --- | --- |
+| Returned an item id | kept | charged |
+| Raised `ChargeRejected` (the provider answered that it created nothing) | given back | failed, tried again next run |
+| Raised a conflict on the idempotency key | kept | nothing charged now: this period was charged before |
+| Raised anything else (timeout, lost connection) | **kept** | `OverageUnsettled`, listed under `unsettled` |
+
+The last row is money that may or may not have been charged. Look the item up at the provider by
+`overage_key(tenant_id, period)`; if it is not there, release the claim in your store and the next
+run charges it. `release_on_unknown_outcome=True` releases it by itself: a provider keeps an
+idempotency key for a limited time, so a later run can then charge the customer a second time. A
+process killed between the claim and the answer also leaves the claim, with no `unsettled` entry.
+
+* A `0` in the contract is a zero: a price of zero is never charged, and without an allowance there
+  is nothing to be over. `zero_terms_mean_plan=True` reads it as "not stated".
+* A period is `YYYY-MM`, and one that is still open is refused (`charge_open_period=True` charges it
+  and never bills the rest of it).
+* Usage run on the tenant's own provider key costs `own_key_overage_factor` of the price, from
+  `own_key_since` on. If the split cannot be read, nothing is charged.
+* The amount is rounded half-up to the cent once. `estimate_overage_brl` uses the same functions, so
+  a screen and an invoice agree.
