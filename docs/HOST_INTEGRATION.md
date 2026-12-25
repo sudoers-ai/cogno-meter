@@ -156,15 +156,16 @@ says: the log is for a person.
 | `UNKNOWN_PURCHASE` | no | the same, for a purchase by a customer who has a plan. It did not pay for that plan, so the row stays as it was and the subscription on it is still followed | **tell a person, and answer with an error.** Somebody paid and has nothing for it yet: map the price, or end that subscription at the provider |
 | `NOT_READ_BACK` | no | the provider could not be asked what the subscription is now, its answer was not usable, or the call had no `gateway` | **answer with an error**: the next delivery asks again. Watch `billing_event_not_read_back`; see *Order*, below |
 | `UNKNOWN_CUSTOMER` | no | nobody on record matches | answer with an error; see below |
-| `OTHER_SUBSCRIPTION` | no | the event is about another subscription, or does not say which; or the row has no subscription because it is a courtesy, or `inactive` | nothing |
+| `OTHER_SUBSCRIPTION` | no | the event is about another subscription, or does not say which; or the row has no subscription because it is a courtesy, or `inactive` | nothing, unless it is an `invoice_paid` that names a subscription: then **tell a person**. Somebody paid for a subscription that no row follows, and has nothing for it here. It is no news when that subscription's own checkout is applied a moment later |
 | `OLDER_EVENT` | no | something newer is already on the row | nothing |
 | `SUBSCRIPTION_ENDED` | no | the stored subscription is canceled, and only a new checkout brings a customer back | nothing |
 | `IGNORED` | no | not an event a subscription reacts to | nothing |
 
-Answer the webhook with 200 for the outcomes that say *nothing*, and for `APPLIED`. An error makes the
-provider send the event again, for a few days, and there it helps: an invoice can arrive **before** the
-checkout that creates its row, and the redelivery finds it. When a paid invoice is still an
-`UNKNOWN_CUSTOMER` a day later, somebody is paying and has no plan: tell a person.
+Answer the webhook with 200 for the outcomes that say *nothing*, and for `APPLIED`; also when an
+`OTHER_SUBSCRIPTION` is one to tell a person about. An error makes the provider send the event again,
+for a few days, and there it helps: an invoice can arrive **before** the checkout that creates its row,
+and the redelivery finds it. When a paid invoice is still an `UNKNOWN_CUSTOMER` a day later, somebody is
+paying and has no plan: tell a person.
 
 **Order.** The order of webhooks is NOT trusted, and neither is what they say. They arrive late, twice
 and in any order, and even one on time says only a part: an old bill paid today says nothing of the year the

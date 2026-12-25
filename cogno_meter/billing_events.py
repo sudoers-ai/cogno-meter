@@ -118,6 +118,7 @@ class BillingOutcome(str, Enum):
     UNKNOWN_CUSTOMER = "unknown_customer"
     #: It is about another subscription than the one on the row, or does not say which. Every
     #: subscription is another one for a courtesy, or a plan that never started, with none of its own.
+    #: When it is an ``invoice_paid`` that names one, somebody pays for a subscription no row follows.
     OTHER_SUBSCRIPTION = "other_subscription"
     #: Something that happened after it is already on the row.
     OLDER_EVENT = "older_event"
