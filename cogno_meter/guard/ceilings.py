@@ -140,8 +140,8 @@ class GuardPolicy:
       negative counts as NOT SET, so a mistyped ceiling silently is no ceiling. NaN and infinity
       are refused even so.
     * ``zero_terms_mean_plan``: ``True`` reads a ``0`` in the contract as "not stated" and takes the
-      plan's value, for a store that writes ``0`` where nobody stated anything (the default of
-      :class:`cogno_meter.Subscription`). A negotiated ``0`` is then lost.
+      plan's value, for a store that writes ``0`` where nobody stated anything
+      (:class:`cogno_meter.Subscription` says ``None`` there). A negotiated ``0`` is then lost.
     * ``clamp_excluded_spend``: ``True`` lets an excluded amount larger than the whole spend bring it
       to zero. By default a sum that disagrees with its own total excludes nothing.
     * ``waived_limit_hides_ceiling``: ``True`` looks at one crossed limit per turn. When it is one

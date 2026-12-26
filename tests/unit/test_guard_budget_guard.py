@@ -7,7 +7,8 @@ import pytest
 from guard_catalogue import (CATALOGUE, GROVE, SEED, Ledger, Monthly, Store, contact, plan,
                              subscription, tenant)
 
-from cogno_meter import BudgetInputs, BudgetReason, evaluate_budget
+from cogno_meter import (BudgetInputs, BudgetReason, Subscription, evaluate_budget, live_plan_id,
+                         subscription_expired)
 from cogno_meter.guard import (AUDIT_ACTIONS, BudgetDecision, BudgetGuard, GuardPolicy, OnFailure,
                                PlanCatalogue, QuotaExceededError, TokenCapReason, UnverifiedReason,
                                default_text, estimate_overage_brl, runtime_limits)
@@ -468,6 +469,22 @@ async def test_an_allowance_nobody_stated_is_the_plans_and_never_no_quota(absent
     assert (await Rig(sub=sub, used=600_000, policy=policy).refused()
             ).reason is BudgetReason.MONTHLY_TOKENS
     await Rig(sub=sub, used=479_999, policy=policy).allowed()
+
+
+async def test_the_librarys_own_subscription_with_no_allowance_is_held_to_the_plans():
+    """A plan of 600,000 tokens with no daily ceiling, and a row that says only which plan it is: 260
+    million were served, and nobody was charged for one."""
+    no_days = plan(daily_budget_brl=0.0, identity_daily_budget_brl=0.0, daily_token_cap_pct=0.0,
+                   identity_daily_token_cap_pct=0.0, daily_caps_fixed=False,
+                   identity_daily_caps_fixed=False)
+    bare = Subscription("acme", "seed", status="active")
+    kw = dict(sub=bare, catalogue=PlanCatalogue({"seed": no_days}, fallback_id="seed"),
+              plan_id_of=lambda s: live_plan_id(s, default_plan_id="seed"),
+              is_expired=subscription_expired)
+    assert estimate_overage_brl(260_000_000, bare, plan=no_days) == 0.0
+    for used in (600_000, 260_000_000):
+        assert (await Rig(used=used, **kw).refused()).reason is BudgetReason.MONTHLY_TOKENS
+    await Rig(used=599_999, **kw).allowed()
 
 
 async def test_the_legacy_zero_means_the_plan_by_option():
