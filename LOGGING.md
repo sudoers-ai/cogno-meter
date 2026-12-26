@@ -107,6 +107,7 @@ compares this table with the code, both ways.
 | `overage_charge_failed` | ERROR | A charge failed and the period was given back. |
 | `overage_unsettled` | ERROR | A charge has an unknown outcome, or its claim could not be given back. The claim stays until somebody looks it up. |
 | `overage_claim_without_charge` | ERROR | The claim was taken before and no charge is known for it: the run that took it died. |
+| `overage_contract_gone` | ERROR | The period owes money by its own terms, no charge is known for it, and the subscription was deleted. |
 | `overage_idempotency_conflict` | ERROR | The provider holds this key with other parameters. |
 | `overage_tenant_failed` | WARNING | One tenant failed; the run went on. |
 | `overage_audit_failed` | WARNING | The audit sink raised after a charge. |

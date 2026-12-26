@@ -12,7 +12,7 @@ from guard_catalogue import CATALOGUE, GROVE, SEED, Store, plan, subscription
 
 from cogno_meter import PriceBook, compute_bill
 from cogno_meter.guard import UnreadableValue
-from cogno_meter.guard.overage import (ChargeRejected, OriginLedgerUnavailable, OverageBiller,
+from cogno_meter.guard.overage import (ChargeRejected, ContractGone, OriginLedgerUnavailable, OverageBiller,
                                        OverageCharge, OverageOutcome, OverageStatus,
                                        OverageUnsettled, PeriodNotClosed, PeriodTerms,
                                        PeriodTermsUnavailable, default_description,
@@ -288,7 +288,7 @@ def unchanged(store, plan_of=lambda s: CATALOGUE.get(s.plan_id)):
     """``terms_of`` for a tenant whose contract never changed."""
     async def terms_of(tenant_id, period):
         sub = await store.get(tenant_id)
-        return PeriodTerms.of(sub, plan_of(sub), period=period)
+        return None if sub is None else PeriodTerms.of(sub, plan_of(sub), period=period)
     return terms_of
 
 
@@ -476,6 +476,66 @@ async def test_nobody_to_bill():
                          customer_of=lambda s: "x", closed_period=lambda: "2031-04", exempt=(),
                          currency="eur", charge=True, charge_of=world.charge_of)
     assert (await none.settle("acme")).status is OverageStatus.NO_SUBSCRIPTION
+
+
+def after_the_contract(world, *, limit=2_000_000, price=2.5, **kw):
+    """A biller whose tenants have no subscription any more, and terms written down for every month."""
+    async def terms_of(tenant_id, period):
+        return PeriodTerms(period, limit, price, 1.0)
+    return biller(world, Store(None), **{"terms_of": terms_of, **kw})
+
+
+@pytest.mark.parametrize("charge", [True, False], ids=["charging", "rehearsing"])
+async def test_a_debt_does_not_vanish_with_its_contract(charge, caplog):
+    """Nine million tokens under an allowance of two at 2.50, and then the subscription was deleted: 17.50
+    that no run mentioned."""
+    world = World(9_000_000)
+    for _run in range(2):
+        out = await after_the_contract(world, charge=charge).bill_all(["acme"])
+        assert (out["billed"], out["failed"], out.get("unsettled")) == (0, 1, ["acme"])
+    assert "event=overage_contract_gone tenant=acme period=2031-04 amount=17.50 error=-" in caplog.text
+    assert world.sent == [] and world.claimed == set() and world.audits == []
+    with pytest.raises(ContractGone) as caught:
+        await after_the_contract(world, charge=charge).settle("acme")
+    assert isinstance(caught.value, OverageUnsettled) and "acme" not in str(caught.value)
+    assert (caught.value.tenant_id, caught.value.period) == ("acme", "2031-04")
+
+
+async def test_a_period_charged_before_its_contract_was_deleted_is_not_owed(caplog):
+    world = World(4_000_000)
+    assert await biller(world).bill_tenant("acme") == 6.4
+    again = await after_the_contract(world).settle("acme")
+    assert (again.status, again.item_id) == (OverageStatus.ALREADY_BILLED, "item-0")
+    assert "unsettled" not in await after_the_contract(world).bill_all(["acme"])
+    assert "overage_contract_gone" not in caplog.text
+
+    async def down(tenant_id, period):
+        raise ProviderTimeout("acct-9")
+    for kw, error in (({"charge_of": down}, "ProviderTimeout"), ({"claim_proves_charge": True}, "-")):
+        caplog.clear()                                 # nobody can say it was charged: it is told
+        assert (await after_the_contract(world, **kw).bill_all(["acme"]))["unsettled"] == ["acme"]
+        assert f"amount=5.00 error={error}" in caplog.text and "acct-9" not in caplog.text
+    assert len(world.items) == 1
+
+
+@pytest.mark.parametrize("used, terms, status", [
+    (2_000_000, {}, OverageStatus.WITHIN_ALLOWANCE), (2_000_100, {}, OverageStatus.BELOW_ONE_CENT),
+    (9_000_000, {"price": 0.0}, OverageStatus.NO_RATE), (9_000_000, {"limit": 0}, OverageStatus.NO_ALLOWANCE)],
+    ids=["within", "cent", "no-price", "no-quota"])
+async def test_a_deleted_contract_that_owes_nothing_is_nobodys_business(used, terms, status):
+    world = World(used)
+    assert (await after_the_contract(world, **terms).settle("acme")).status is status
+    assert "unsettled" not in await after_the_contract(world, **terms).bill_all(["acme"])
+
+
+async def test_whether_a_deleted_contract_owes_is_not_guessed():
+    async def down(tenant_id, period):
+        raise ProviderTimeout("acct-9")
+    world = World(9_000_000)
+    out = await after_the_contract(world, terms_of=down).bill_all(["acme"])
+    assert (out["failed"], out["terms_unavailable"]) == (1, ["acme"])
+    now = biller(world, Store(None), charge_at_current_terms=True)          # there are none to ask
+    assert (await now.settle("acme")).status is OverageStatus.NO_SUBSCRIPTION
 
 
 async def test_an_exempt_tenant_is_never_read_or_claimed():

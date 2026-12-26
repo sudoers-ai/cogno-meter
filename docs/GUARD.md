@@ -94,8 +94,9 @@ taken before the provider is called, and it is given back only when nothing was 
 | Raised anything else (timeout, lost connection) | **kept** | `OverageUnsettled`, listed under `unsettled` |
 | Rejected it, and the claim could not be given back | **kept** | the same |
 | Nothing: the claim was held already and `charge_of` knows no charge | **kept** | the same, on every run |
+| Nothing: the subscription was deleted, and the period owes by its own terms | not taken | `ContractGone`, listed under `unsettled` on every run, and in a rehearsal |
 
-The last three rows are money that may or may not have been charged. Look the item up at the provider by
+The three rows before the last are money that may or may not have been charged. Look the item up at the provider by
 `overage_key(tenant_id, period)`; if it is not there, release the claim in your store and the next
 run charges it. `release_on_unknown_outcome=True` releases it by itself: a provider keeps an
 idempotency key for a limited time, so a later run can then charge the customer a second time.
@@ -104,6 +105,12 @@ A process killed between the claim and the answer leaves a claim too. The next r
 asks `charge_of(tenant_id, period)`, from your audit or from the provider: an item id means it was
 billed. While another run is still sending, the answer is `None` as well, so look before you release.
 `claim_proves_charge=True` does without the question, and a period lost that way is never collected.
+
+**A deleted subscription does not settle what it owed.** The terms of the period say what that is, and there
+is no row left to say who pays. The line `overage_contract_gone` has the amount. Look the item up first, then
+put the row back with its customer, or collect it by hand and have `charge_of` answer for it. To give the debt
+up, write the terms of that period with a price of `0`. A tenant with no subscription and no terms for the
+period owes nothing that anybody can know, and is not listed.
 
 * A `0` in the contract is a zero: a price of zero is never charged, and an allowance of zero is no
   monthly quota, so there is nothing to be over. `zero_terms_mean_plan=True` reads it as "not stated".

@@ -70,10 +70,19 @@ class OverageUnsettled(RuntimeError):
     """The period is claimed and no charge is known for it: the outcome of one was lost, the claim
     could not be given back, or the run that took it died. The claim stays, and no run retries it."""
 
+    _says = "is claimed and no charge is known for it"
+
     def __init__(self, tenant_id: str, period: str) -> None:
         self.tenant_id = tenant_id
         self.period = period
-        super().__init__(f"the overage of period {period} is claimed and no charge is known for it")
+        super().__init__(f"the overage of period {period} {self._says}")
+
+
+class ContractGone(OverageUnsettled):
+    """By its terms the period owes money, no charge is known for it, and there is no subscription left to
+    say who pays. Nothing is claimed for it here, and every run says it again."""
+
+    _says = "is owed and its subscription is gone"
 
 
 class PeriodNotClosed(ValueError):
@@ -350,7 +359,8 @@ class OverageBiller:
     ``charge_at_current_terms=True`` does without ``terms_of``: every period is charged by the terms the
     subscription states today, over ``plan_of(sub)``, the :class:`PlanDefinition` it names
     (``zero_terms_mean_plan`` is :func:`resolve_billing_terms`'s). Unsafe: a tenant that moved to a
-    smaller plan after the period closed is charged for usage its allowance covered.
+    smaller plan after the period closed is charged for usage its allowance covered, and what a tenant
+    owed when its subscription was deleted is not charged and not told.
 
     ``release_on_unknown_outcome=True`` gives the claim back after ANY gateway failure, so the next
     run sends the charge again. If the first one had reached the provider and its idempotency key
@@ -411,7 +421,9 @@ class OverageBiller:
 
         Business reasons to charge nothing are outcomes. A read that failed, a number that is not
         one and a rejected charge RAISE with the period still chargeable; :class:`OverageUnsettled`
-        raises with it claimed. ``charge_open_period`` (only the literal ``True``) lets a period that
+        raises with it claimed. A tenant whose subscription was deleted still owes what the terms of the
+        period say: :class:`ContractGone`. With no terms either, nothing says that it owed.
+        ``charge_open_period`` (only the literal ``True``) lets a period that
         is still accruing be charged: whatever is used after that moment is then never billed."""
         if not isinstance(tenant_id, str) or not tenant_id.strip():
             raise ValueError("tenant_id is required")
@@ -424,14 +436,14 @@ class OverageBiller:
             logger.info("event=overage_skip_platform_tenant tenant=%s period=%s", tenant_id, period)
             return ended(OverageStatus.EXEMPT)
         sub = await self._subs.get(tenant_id) if self._subs is not None else None
-        if sub is None:
-            return ended(OverageStatus.NO_SUBSCRIPTION)
         terms = await self._period_terms(sub, tenant_id, period)
+        if terms is None:
+            return ended(OverageStatus.NO_SUBSCRIPTION)
         limit, rate = terms.monthly_token_limit, terms.overage_price
         if rate <= 0:
             return ended(OverageStatus.NO_RATE)
-        customer_id = str(self._customer_of(sub) or "").strip()
-        if not customer_id:
+        customer_id = "" if sub is None else str(self._customer_of(sub) or "").strip()
+        if sub is not None and not customer_id:
             logger.warning("event=overage_skip_no_customer tenant=%s period=%s", tenant_id, period)
             return ended(OverageStatus.NO_CUSTOMER)
         if limit <= 0:
@@ -459,6 +471,9 @@ class OverageBiller:
                                currency=self._currency)
         share = min(1.0, own / total) if total > 0 else 0.0
 
+        if sub is None:                # owed, and nobody to send it to
+            return ended(OverageStatus.ALREADY_BILLED, tokens=tokens,
+                         item_id=await self._charge_before_the_end(charge))
         if not self._charge:
             logger.info("event=overage_dry_run tenant=%s period=%s tokens=%d amount=%.2f - NOT "
                         "charged, NOT claimed", tenant_id, period, tokens, amount)
@@ -491,14 +506,17 @@ class OverageBiller:
             raise PeriodNotClosed("the period is still accruing")
         return wanted
 
-    async def _period_terms(self, sub: Any, tenant_id: str, period: str) -> PeriodTerms:
+    async def _period_terms(self, sub: Any, tenant_id: str, period: str) -> Optional[PeriodTerms]:
+        """The terms of the period. ``None`` is a tenant with neither a subscription nor any terms."""
         if self._terms_of is None:
             assert self._plan_of is not None         # the constructor took one or the other
-            return PeriodTerms.of(sub, self._plan_of(sub), period=period,
+            return None if sub is None else PeriodTerms.of(sub, self._plan_of(sub), period=period,
                                   zero_means_plan=self._zero_terms_mean_plan)
         terms, error = None, "-"
         try:
             terms = await self._terms_of(tenant_id, period)
+            if sub is None and terms is None:
+                return None
         except Exception as exc:       # noqa: BLE001 - told by class, and nothing is charged
             error = type(exc).__name__
         if not isinstance(terms, PeriodTerms) or terms.period != period:
@@ -526,17 +544,33 @@ class OverageBiller:
         have died before it sent one."""
         if self._charge_of is None:
             return ""
-        item_id, error = None, "-"
-        try:
-            item_id = await self._charge_of(charge.tenant_id, charge.period)
-        except Exception as exc:       # noqa: BLE001 - told by class; not knowing is not a charge
-            error = type(exc).__name__
-        if isinstance(item_id, str) and item_id.strip():
+        item_id, error = await self._known_charge(charge)
+        if item_id:
             return item_id
         logger.error("event=overage_claim_without_charge tenant=%s period=%s amount=%.2f error=%s - "
                      "claimed and not known to be charged: look it up at the provider",
                      charge.tenant_id, charge.period, charge.amount, error)
         raise OverageUnsettled(charge.tenant_id, charge.period)
+
+    async def _charge_before_the_end(self, charge: OverageCharge) -> str:
+        """The item id of a period charged before its subscription was deleted."""
+        item_id, error = await self._known_charge(charge)
+        if item_id:
+            return item_id
+        logger.error("event=overage_contract_gone tenant=%s period=%s amount=%.2f error=%s - owed, no "
+                     "charge is known and there is no subscription to charge: look it up at the provider",
+                     charge.tenant_id, charge.period, charge.amount, error)
+        raise ContractGone(charge.tenant_id, charge.period)
+
+    async def _known_charge(self, charge: OverageCharge) -> "tuple[str, str]":
+        """``(the item id "charge_of" knows, or "", the class of the error that stopped it)``."""
+        if self._charge_of is None:
+            return "", "-"
+        try:
+            item_id = await self._charge_of(charge.tenant_id, charge.period)
+        except Exception as exc:       # noqa: BLE001 - told by class; not knowing is not a charge
+            return "", type(exc).__name__
+        return (item_id if isinstance(item_id, str) and item_id.strip() else ""), "-"
 
     async def _after_failure(self, exc: Exception, charge: OverageCharge) -> OverageOutcome:
         """The gateway raised with the period claimed. The claim goes back only when nothing was
@@ -567,8 +601,8 @@ class OverageBiller:
         """Settle every tenant once. One tenant's failure never stops the rest.
 
         ``{billed, failed, total, dry_run}``; a rehearsal adds ``would_bill``, ``would_total`` and
-        ``would_charge``; a run that found or left a claim with no known charge adds ``unsettled``,
-        the tenants somebody has to look up; one that could not learn the terms of a period adds
+        ``would_charge``; a run that found or left a claim with no known charge, or a debt whose
+        subscription is gone, adds ``unsettled``, the tenants somebody has to look up; one that could not learn the terms of a period adds
         ``terms_unavailable``, the tenants it did not charge for that. An unusable ``period`` raises
         before the first tenant."""
         if isinstance(tenant_ids, (str, bytes)):
@@ -627,7 +661,7 @@ class OverageBiller:
 
 
 __all__ = [
-    "BILLED_ACTION", "ChargeRejected", "DRY_RUN_ACTION", "InvoiceItemGateway",
+    "BILLED_ACTION", "ChargeRejected", "ContractGone", "DRY_RUN_ACTION", "InvoiceItemGateway",
     "OriginLedgerUnavailable", "OverageBiller", "OverageCharge", "OverageMeter", "OverageOutcome",
     "OverageStatus", "OverageUnsettled", "PeriodNotClosed", "PeriodTerms", "PeriodTermsUnavailable",
     "default_description", "discounted_overage_brl", "estimate_overage_brl", "is_idempotency_conflict",

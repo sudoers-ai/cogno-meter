@@ -39,6 +39,7 @@ from cogno_meter.guard.ceilings import (
 from cogno_meter.guard.group import top_group_spend
 from cogno_meter.guard.overage import (
     ChargeRejected,
+    ContractGone,
     InvoiceItemGateway,
     OriginLedgerUnavailable,
     OverageBiller,
@@ -67,7 +68,8 @@ from cogno_meter.guard.plans import (
 )
 
 __all__ = [
-    "AUDIT_ACTIONS", "BudgetDecision", "BudgetGuard", "ChargeRejected", "DAILY_BUDGET_KEY",
+    "AUDIT_ACTIONS", "BudgetDecision", "BudgetGuard", "ChargeRejected", "ContractGone",
+    "DAILY_BUDGET_KEY",
     "DEGRADABLE", "DEGRADED_ACTION", "DEGRADE_MULTIPLE_KEY", "DailyCap", "DailyCaps", "DegradeBound",
     "GuardPolicy", "InvoiceItemGateway", "MonthlyUsage", "ON_THE_HOUSE_ACTION", "OnFailure",
     "OriginLedgerUnavailable", "OverageBiller", "OverageCharge", "OverageMeter", "OverageOutcome",
