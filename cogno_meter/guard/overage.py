@@ -16,6 +16,11 @@ person or a lookup at the provider settles it. A provider remembers an idempoten
 time, so sending the same key again on a later run is not a safe retry. The cost of this order is
 money not collected until somebody looks, never money collected twice.
 
+**A period is charged by the terms of that period** (:class:`PeriodTerms`), which the deployment wrote
+down while it was open. The subscription row and the catalogue hold today's: a tenant that moved to a
+smaller plan would pay for usage its old allowance covered. Where the terms of the period cannot be
+had, :class:`PeriodTermsUnavailable` is raised and the period stays chargeable.
+
 Nothing is charged unless ``charge=True``. Without it a run computes and reports the same amounts,
 claims nothing and never touches the gateway.
 """
@@ -48,6 +53,11 @@ DRY_RUN_ACTION = "OVERAGE_DRY_RUN"
 class OriginLedgerUnavailable(RuntimeError):
     """The ledger that splits usage by the key it ran on could not answer. Not the same as "no
     usage on the tenant's own key": the full price must not be charged off a missing read."""
+
+
+class PeriodTermsUnavailable(RuntimeError):
+    """Nobody could say which allowance and price a period ran under. Today's are never used in their
+    place: they charge a tenant that changed plan for a contract it did not have."""
 
 
 class ChargeRejected(Exception):
@@ -131,11 +141,44 @@ def resolve_billing_terms(sub: Any, plan: PlanDefinition, *,
             plan.overage_price if rate is None else rate)
 
 
+@dataclass(frozen=True)
+class PeriodTerms:
+    """The terms one tenant's ``period`` is charged by. Nothing here is optional: a number that is
+    missing cannot be taken from the catalogue of another day.
+
+    ``overage_price=0`` is a period nothing is charged for, and the answer for one that came before the
+    contract; ``monthly_token_limit=0`` is one with no monthly quota."""
+
+    period: str
+    monthly_token_limit: int
+    overage_price: float
+    own_key_overage_factor: float
+
+    def __post_init__(self) -> None:
+        _period_key(self.period)
+        for name, value in (("monthly_token_limit", read_count(self.monthly_token_limit,
+                                                               "monthly_token_limit")),
+                            ("overage_price", read_amount(self.overage_price, "overage_price")),
+                            ("own_key_overage_factor", read_amount(self.own_key_overage_factor,
+                                                                   "own_key_overage_factor"))):
+            if value is None or (name == "own_key_overage_factor" and value > 1):
+                raise UnreadableValue(name)
+
+    @classmethod
+    def of(cls, sub: Any, plan: PlanDefinition, *, period: str,
+           zero_means_plan: bool = False) -> "PeriodTerms":
+        """The terms ``sub`` is on NOW (:func:`resolve_billing_terms`), to be written down as those of
+        ``period`` while it is still the open one."""
+        limit, rate = resolve_billing_terms(sub, plan, zero_means_plan=zero_means_plan)
+        return cls(period, limit, rate, plan.own_key_overage_factor)
+
+
 def estimate_overage_brl(monthly_tokens: int, sub: Any, *, plan: PlanDefinition,
                          tenant_tokens: int = 0, total_tokens: int = 0,
                          zero_means_plan: bool = False) -> float:
-    """What :class:`OverageBiller` would charge for ``monthly_tokens``, through the same terms and
-    the same arithmetic. Without the own-key counts it is the FULL price, never a discount guessed."""
+    """What :class:`OverageBiller` would charge for ``monthly_tokens`` on the terms ``sub`` states now,
+    through the same arithmetic: the estimate of an OPEN period. A closed one may have run on others.
+    Without the own-key counts it is the FULL price, never a discount guessed."""
     if sub is None:
         return 0.0
     used = read_whole(monthly_tokens, "monthly_tokens")
@@ -285,9 +328,10 @@ def _period_key(period: Any) -> str:
 class OverageBiller:
     """Charges the overage of a closed period, once per ``(tenant, period)``.
 
-    Functions the deployment owns: ``plan_of(sub)`` is the :class:`PlanDefinition` a subscription
-    names; ``customer_of(sub)`` its customer id at the provider (blank = none);
-    ``closed_period()`` the last period that can no longer change.
+    Functions the deployment owns: ``terms_of(tenant_id, period)`` answers the :class:`PeriodTerms` of
+    that period, or ``None`` when it does not know them; ``customer_of(sub)`` is a subscription's
+    customer id at the provider (blank = none); ``closed_period()`` the last period that can no longer
+    change.
 
     ``exempt`` is required, and may be empty: the tenants the platform runs for itself are never
     billed and never claimed, so ending an exemption leaves the period chargeable. ``charge`` (only
@@ -295,19 +339,34 @@ class OverageBiller:
     ``own_key_overage_factor`` took effect. ``describe(charge)`` writes the invoice line.
     ``empty_split_is_full_price`` is :func:`overage_origin_split`'s.
 
+    ``charge_at_current_terms=True`` does without ``terms_of``: every period is charged by the terms the
+    subscription states today, over ``plan_of(sub)``, the :class:`PlanDefinition` it names
+    (``zero_terms_mean_plan`` is :func:`resolve_billing_terms`'s). Unsafe: a tenant that moved to a
+    smaller plan after the period closed is charged for usage its allowance covered.
+
     ``release_on_unknown_outcome=True`` gives the claim back after ANY gateway failure, so the next
     run sends the charge again. If the first one had reached the provider and its idempotency key
     has expired there, the customer pays twice."""
 
     def __init__(self, meter: OverageMeter, subscriptions: Any, gateway: InvoiceItemGateway, *,
-                 plan_of: Callable[[Any], PlanDefinition], customer_of: Callable[[Any], str],
-                 closed_period: Callable[[], str], exempt: Iterable[str], currency: str,
+                 customer_of: Callable[[Any], str], closed_period: Callable[[], str],
+                 exempt: Iterable[str], currency: str,
+                 terms_of: "Optional[Callable[[str, str], Awaitable[Optional[PeriodTerms]]]]" = None,
+                 charge_at_current_terms: bool = False,
+                 plan_of: Optional[Callable[[Any], PlanDefinition]] = None,
                  charge: bool = False, own_key_since: Optional[float] = None,
                  describe: Callable[[OverageCharge], Awaitable[str]] = default_description,
                  audit: Optional[Callable[[str, str, str, dict], Awaitable[Any]]] = None,
                  zero_terms_mean_plan: bool = False, release_on_unknown_outcome: bool = False,
                  empty_split_is_full_price: bool = False,
                  is_conflict: Callable[[Exception], bool] = is_idempotency_conflict) -> None:
+        if charge_at_current_terms is True:
+            if plan_of is None or terms_of is not None:
+                raise TypeError("charge_at_current_terms reads plan_of, and no terms_of")
+        elif terms_of is None or plan_of is not None or zero_terms_mean_plan is True:
+            raise TypeError("terms_of is required, and plan_of and zero_terms_mean_plan go with "
+                            "charge_at_current_terms=True")
+        self._terms_of = terms_of
         self._meter = meter
         self._subs = subscriptions
         self._gateway = gateway
@@ -354,8 +413,8 @@ class OverageBiller:
         sub = await self._subs.get(tenant_id) if self._subs is not None else None
         if sub is None:
             return ended(OverageStatus.NO_SUBSCRIPTION)
-        plan = self._plan_of(sub)
-        limit, rate = resolve_billing_terms(sub, plan, zero_means_plan=self._zero_terms_mean_plan)
+        terms = await self._period_terms(sub, tenant_id, period)
+        limit, rate = terms.monthly_token_limit, terms.overage_price
         if rate <= 0:
             return ended(OverageStatus.NO_RATE)
         customer_id = str(self._customer_of(sub) or "").strip()
@@ -366,21 +425,20 @@ class OverageBiller:
             logger.warning("event=overage_skip_no_allowance tenant=%s period=%s", tenant_id, period)
             return ended(OverageStatus.NO_ALLOWANCE)
 
-        # The amount and the claim name the same period, and the plan is the SUBSCRIPTION's terms.
+        # The amount, the terms and the claim are of the same period.
         bill = await self._meter.bill(
-            tenant_id, Plan(name=plan.label, monthly_token_limit=limit, overage_price=rate,
-                            base_price=plan.price_brl), period=period)
+            tenant_id, Plan(name=period, monthly_token_limit=limit, overage_price=rate), period=period)
         tokens = read_count(getattr(bill, "overage_tokens", None), "overage_tokens")
         if tokens is None:
             raise UnreadableValue("overage_tokens")
         if tokens == 0:
             return ended(OverageStatus.WITHIN_ALLOWANCE)
-        own, total = await self._own_key_share(tenant_id, plan, period, billable=limit + tokens)
+        own, total = await self._own_key_share(tenant_id, terms, billable=limit + tokens)
         own_part, full_part = overage_split_tokens(
             overage_tokens=tokens, tenant_tokens=own, total_tokens=total)
         amount = discounted_overage_brl(
             overage_tokens=tokens, tenant_tokens=own, total_tokens=total, rate=rate,
-            own_key_factor=plan.own_key_overage_factor)
+            own_key_factor=terms.own_key_overage_factor)
         if amount <= 0:
             return ended(OverageStatus.BELOW_ONE_CENT, tokens=tokens)
         charge = OverageCharge(tenant_id=tenant_id, period=period, tokens=tokens,
@@ -419,9 +477,26 @@ class OverageBiller:
             raise PeriodNotClosed("the period is still accruing")
         return wanted
 
-    async def _own_key_share(self, tenant_id: str, plan: PlanDefinition, period: str, *,
+    async def _period_terms(self, sub: Any, tenant_id: str, period: str) -> PeriodTerms:
+        if self._terms_of is None:
+            assert self._plan_of is not None         # the constructor took one or the other
+            return PeriodTerms.of(sub, self._plan_of(sub), period=period,
+                                  zero_means_plan=self._zero_terms_mean_plan)
+        terms, error = None, "-"
+        try:
+            terms = await self._terms_of(tenant_id, period)
+        except Exception as exc:       # noqa: BLE001 - told by class, and nothing is charged
+            error = type(exc).__name__
+        if not isinstance(terms, PeriodTerms) or terms.period != period:
+            logger.error("event=overage_terms_unavailable tenant=%s period=%s error=%s - not charged",
+                         tenant_id, period, error)
+            raise PeriodTermsUnavailable("the terms of the period are not available")
+        return terms
+
+    async def _own_key_share(self, tenant_id: str, terms: PeriodTerms, *,
                              billable: int) -> "tuple[int, int]":
-        if plan.own_key_overage_factor == 1:
+        period = terms.period
+        if terms.own_key_overage_factor == 1:
             return 0, 0                # one price for every token: there is no split to read
         try:
             return await overage_origin_split(
@@ -458,13 +533,16 @@ class OverageBiller:
 
         ``{billed, failed, total, dry_run}``; a rehearsal adds ``would_bill``, ``would_total`` and
         ``would_charge``; a run that left charges with an unknown outcome adds ``unsettled``, the
-        tenants somebody has to look up. An unusable ``period`` raises before the first tenant."""
+        tenants somebody has to look up; one that could not learn the terms of a period adds
+        ``terms_unavailable``, the tenants it did not charge for that. An unusable ``period`` raises
+        before the first tenant."""
         if isinstance(tenant_ids, (str, bytes)):
             raise TypeError("tenant_ids takes a collection of ids, not one string")
         period = self._period_to_settle(period, charge_open_period)
         billed, failed, total = 0, 0, 0.0
         rehearsed: "list[OverageOutcome]" = []
         unsettled: "list[str]" = []
+        no_terms: "list[str]" = []
         for tenant_id in dict.fromkeys(tenant_ids):
             try:
                 outcome = await self.settle(tenant_id, period=period,
@@ -473,6 +551,8 @@ class OverageBiller:
                 failed += 1
                 if isinstance(exc, OverageUnsettled):
                     unsettled.append(tenant_id)
+                if isinstance(exc, PeriodTermsUnavailable):
+                    no_terms.append(tenant_id)
                 logger.warning("event=overage_tenant_failed tenant=%s period=%s error=%s", tenant_id,
                                period, type(exc).__name__)
                 continue
@@ -485,6 +565,8 @@ class OverageBiller:
                                  "dry_run": not self._charge}
         if unsettled:
             out["unsettled"] = unsettled
+        if no_terms:
+            out["terms_unavailable"] = no_terms
         if not self._charge:
             out["would_bill"] = len(rehearsed)
             out["would_total"] = round(sum(o.amount or 0.0 for o in rehearsed), 2)
@@ -512,8 +594,8 @@ class OverageBiller:
 __all__ = [
     "BILLED_ACTION", "ChargeRejected", "DRY_RUN_ACTION", "InvoiceItemGateway",
     "OriginLedgerUnavailable", "OverageBiller", "OverageCharge", "OverageMeter", "OverageOutcome",
-    "OverageStatus", "OverageUnsettled", "PeriodNotClosed", "default_description",
-    "discounted_overage_brl", "estimate_overage_brl", "is_idempotency_conflict",
+    "OverageStatus", "OverageUnsettled", "PeriodNotClosed", "PeriodTerms", "PeriodTermsUnavailable",
+    "default_description", "discounted_overage_brl", "estimate_overage_brl", "is_idempotency_conflict",
     "overage_key", "overage_origin_split", "overage_split_tokens", "reconcile_origin_overage",
     "resolve_billing_terms",
 ]

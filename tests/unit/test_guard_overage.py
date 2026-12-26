@@ -14,7 +14,8 @@ from cogno_meter import PriceBook, compute_bill
 from cogno_meter.guard import UnreadableValue
 from cogno_meter.guard.overage import (ChargeRejected, OriginLedgerUnavailable, OverageBiller,
                                        OverageCharge, OverageOutcome, OverageStatus,
-                                       OverageUnsettled, PeriodNotClosed, default_description,
+                                       OverageUnsettled, PeriodNotClosed, PeriodTerms,
+                                       PeriodTermsUnavailable, default_description,
                                        discounted_overage_brl, estimate_overage_brl,
                                        is_idempotency_conflict, overage_key, overage_origin_split,
                                        overage_split_tokens, resolve_billing_terms)
@@ -278,11 +279,22 @@ class World:
         self.audits.append(row)
 
 
+def unchanged(store, plan_of=lambda s: CATALOGUE.get(s.plan_id)):
+    """``terms_of`` for a tenant whose contract never changed."""
+    async def terms_of(tenant_id, period):
+        sub = await store.get(tenant_id)
+        return PeriodTerms.of(sub, plan_of(sub), period=period)
+    return terms_of
+
+
 def biller(world, sub=None, **kw):
     store = sub if hasattr(sub, "get") else Store(subscription() if sub is None else sub)
-    args = dict(plan_of=lambda s: CATALOGUE.get(s.plan_id), customer_of=lambda s: s.customer,
-                closed_period=lambda: "2031-04", exempt=(), currency="eur", charge=True,
-                audit=world.audit)
+    args = dict(customer_of=lambda s: s.customer, closed_period=lambda: "2031-04", exempt=(),
+                currency="eur", charge=True, audit=world.audit)
+    if kw.get("charge_at_current_terms") is True:
+        args["plan_of"] = lambda s: CATALOGUE.get(s.plan_id)
+    elif "terms_of" not in kw:
+        args["terms_of"] = unchanged(store, *([kw.pop("plan_of")] if "plan_of" in kw else []))
     args.update(kw)
     return OverageBiller(world, store, world, **args)
 
@@ -300,6 +312,85 @@ async def test_the_last_closed_period_is_charged_once():
     again = await biller(world).settle("acme")
     assert again == OverageOutcome("acme", "2031-04", OverageStatus.ALREADY_BILLED, tokens=2_000_000)
     assert len(world.items) == 1 and await biller(world).bill_tenant("acme") == 0.0
+
+
+# ── whose terms ───────────────────────────────────────────────────────────────────────────────
+
+
+async def test_a_closed_period_is_charged_by_its_own_terms_and_not_by_todays():
+    """Nine million tokens under an allowance of ten, and then a move to a plan of two: nothing is
+    owed, and today's contract would charge seven million at 2.50."""
+    today = subscription(monthly_token_limit=2_000_000, overage_price=2.5)
+
+    async def terms_of(tenant_id, period):
+        return {"2031-04": PeriodTerms("2031-04", 10_000_000, 2.5, 1.0)}.get(period)
+    world = World(9_000_000)
+    out = await biller(world, today, terms_of=terms_of).settle("acme")
+    assert (out.status, out.amount) == (OverageStatus.WITHIN_ALLOWANCE, None)
+    assert world.sent == [] and world.claimed == set()
+    assert await biller(world, today, charge_at_current_terms=True).bill_tenant("acme") == 17.5
+
+
+async def test_every_term_is_the_periods_the_price_and_the_discount_too():
+    async def terms_of(tenant_id, period):
+        return PeriodTerms(period, 1_000_000, 4.0, 0.25)
+    world = World(3_000_000, own=1.0)                 # today: two million at 3.20, own key at 0.4
+    assert await biller(world, terms_of=terms_of).bill_tenant("acme") == 2.0
+
+
+async def test_terms_nobody_wrote_down_are_never_todays(caplog):
+    async def unknown(tenant_id, period):
+        return None
+
+    async def another_month(tenant_id, period):
+        return PeriodTerms("2031-05", 1, 9.0, 1.0)
+
+    async def bare(tenant_id, period):
+        return (2_000_000, 3.2)
+
+    async def broken(tenant_id, period):
+        raise ProviderTimeout("acct-9")
+    for terms_of, error in ((unknown, "-"), (another_month, "-"), (bare, "-"),
+                            (broken, "ProviderTimeout")):
+        for charge in (True, False):
+            caplog.clear()
+            world = World()
+            with pytest.raises(PeriodTermsUnavailable) as caught:
+                await biller(world, terms_of=terms_of, charge=charge).settle("acme")
+            assert f"event=overage_terms_unavailable tenant=acme period=2031-04 error={error}" \
+                in caplog.text
+            assert "acct-9" not in caplog.text + str(caught.value)
+            assert world.sent == [] and world.claimed == set() and world.audits == []
+
+
+async def test_a_run_names_the_tenants_whose_terms_are_unknown():
+    async def terms_of(tenant_id, period):
+        return None if tenant_id == "b" else PeriodTerms(period, 2_000_000, 3.2, 1.0)
+    out = await biller(World(), terms_of=terms_of).bill_all(["a", "b", "c"])
+    assert out == {"billed": 2, "failed": 1, "total": 12.8, "dry_run": False,
+                   "terms_unavailable": ["b"]}
+
+
+def test_a_biller_says_whose_terms_it_charges_by():
+    world, plan_of, terms_of = World(), CATALOGUE.get, unchanged(Store(subscription()))
+    args = dict(customer_of=len, closed_period=str, exempt=(), currency="eur")
+    for wrong in ({}, {"plan_of": plan_of}, {"plan_of": plan_of, "charge_at_current_terms": 1},
+                  {"charge_at_current_terms": True}, {"terms_of": terms_of, "plan_of": plan_of},
+                  {"terms_of": terms_of, "zero_terms_mean_plan": True},
+                  {"terms_of": terms_of, "plan_of": plan_of, "charge_at_current_terms": True}):
+        with pytest.raises(TypeError, match="terms_of"):
+            OverageBiller(world, None, world, **args, **wrong)
+
+
+@pytest.mark.parametrize("wrong", [("2031-4", 1, 1.0, 1.0), ("2031-04", None, 1.0, 1.0),
+                                   ("2031-04", 1, None, 1.0), ("2031-04", 1, NAN, 1.0),
+                                   ("2031-04", -1, 1.0, 1.0), ("2031-04", 1, 1.0, None),
+                                   ("2031-04", 1, 1.0, 1.1)],
+                         ids=["period", "no-allowance", "no-price", "nan", "negative", "no-factor",
+                              "factor"])
+def test_the_terms_of_a_period_are_all_stated(wrong):
+    with pytest.raises(ValueError):
+        PeriodTerms(*wrong)
 
 
 async def test_a_price_below_one_and_an_allowance_of_one_token_are_charged():
@@ -342,8 +433,8 @@ async def test_the_money_that_moved():
 async def test_without_the_literal_true_nothing_is_charged_or_claimed(flag):
     world = World()
     kw = {} if flag is None else {"charge": flag}
-    args = dict(plan_of=lambda s: GROVE, customer_of=lambda s: "acct-9", exempt=(), currency="eur",
-                closed_period=lambda: "2031-04", audit=world.audit, **kw)
+    args = dict(terms_of=unchanged(Store(subscription())), customer_of=lambda s: "acct-9", exempt=(),
+                currency="eur", closed_period=lambda: "2031-04", audit=world.audit, **kw)
     it = OverageBiller(world, Store(subscription()), world, **args)
     out = await it.settle("acme")
     assert (out.status, out.amount) == (OverageStatus.REHEARSED, 6.4)
@@ -373,8 +464,9 @@ async def test_reasons_to_charge_nothing_leave_the_period_chargeable(sub, used, 
 async def test_nobody_to_bill():
     assert (await biller(World(), Store(None)).settle("acme")).status is OverageStatus.NO_SUBSCRIPTION
     world = World()
-    none = OverageBiller(world, None, world, plan_of=lambda s: GROVE, customer_of=lambda s: "x",
-                         closed_period=lambda: "2031-04", exempt=(), currency="eur", charge=True)
+    none = OverageBiller(world, None, world, terms_of=unchanged(Store(None)),
+                         customer_of=lambda s: "x", closed_period=lambda: "2031-04", exempt=(),
+                         currency="eur", charge=True)
     assert (await none.settle("acme")).status is OverageStatus.NO_SUBSCRIPTION
 
 
@@ -387,10 +479,13 @@ async def test_an_exempt_tenant_is_never_read_or_claimed():
 
 async def test_the_legacy_zero_is_an_option():
     legacy = subscription(monthly_token_limit=0, overage_price=0.0)
-    out = await biller(World(), legacy, zero_terms_mean_plan=True).settle("acme")
+    now = {"charge_at_current_terms": True}
+    out = await biller(World(), legacy, zero_terms_mean_plan=True, **now).settle("acme")
     assert (out.status, out.amount) == (OverageStatus.CHARGED, 6.4)
-    assert (await biller(World(), legacy, zero_terms_mean_plan=1).settle("acme")
+    assert (await biller(World(), legacy, zero_terms_mean_plan=1, **now).settle("acme")
             ).status is OverageStatus.NO_RATE
+    written = PeriodTerms.of(legacy, GROVE, period="2031-04", zero_means_plan=True)
+    assert written == PeriodTerms("2031-04", 2_000_000, 3.2, 0.4)
 
 
 @pytest.mark.parametrize("tokens", [None, NAN, -1, True, "9"],
@@ -583,7 +678,7 @@ async def test_a_failed_audit_does_not_undo_a_charge(caplog):
 
 
 def test_who_is_exempt_and_the_currency_have_no_default():
-    args = dict(plan_of=len, customer_of=len, closed_period=str)
+    args = dict(terms_of=len, customer_of=len, closed_period=str)
     for missing in ({"currency": "eur"}, {"exempt": ()}):
         with pytest.raises(TypeError):
             OverageBiller(None, None, None, **args, **missing)

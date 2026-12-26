@@ -70,11 +70,18 @@ It is a gate, not a reservation: turns authorized at the same instant read the s
 
 ```python
 biller = OverageBiller(
-    meter, subscriptions, gateway, plan_of=plan_of, customer_of=customer_of,
+    meter, subscriptions, gateway, terms_of=terms_of_period, customer_of=customer_of,
     closed_period=last_closed_period, exempt=platform_tenants, currency="eur",
     charge=True)                       # omitted: a rehearsal, nothing is charged or claimed
 result = await biller.bill_all(tenant_ids)
 ```
+
+**A period is charged by its own terms.** `terms_of(tenant_id, period)` answers the `PeriodTerms` the
+period ran under. Write them down while it is open, `PeriodTerms.of(sub, plan, period=...)`, whenever
+the contract changes: the subscription row only holds today's. `None`, an error or the terms of another
+period raise `PeriodTermsUnavailable`: nothing is charged, the period stays chargeable, and the run
+lists the tenant under `terms_unavailable`. `charge_at_current_terms=True` charges every period by
+today's contract, so a tenant that moved to a smaller plan pays for usage its allowance covered.
 
 **At most one charge per `(tenant, period)`.** The claim is one conditional write in your store,
 taken before the provider is called, and it is given back only when nothing was created:
