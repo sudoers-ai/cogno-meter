@@ -15,6 +15,8 @@ Around that arithmetic sit the three things a bill needs to be true: the custome
 
 What was used is kept by the **ledger** (`cogno_meter.ledger`, imported by path): one priced
 row for each call, one total for each company and period, over stores the host provides.
+The **guard** (`cogno_meter.guard`, imported by path) reads it to say whether a turn may run,
+and charges the overage of a closed period once.
 
 Zero dependencies in the base install. The arithmetic and the subscription rules do no
 I/O; the two modules that reach the network (`fx`, `stripe_gateway`) import their client

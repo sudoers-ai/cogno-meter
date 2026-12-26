@@ -65,7 +65,22 @@
     and `UsageEventStore`.
   - What decides an amount has no default: the price book, the model an embedding is charged as, and the
     rates of a row and of a total that carry none.
-- **`LOGGING.md`** lists the events of the ledger, and a test compares the list with the code.
+- **The guard** (`cogno_meter.guard`): what a tenant may spend, and what is charged when it spends more. The
+  stores, the clock, the texts and the payment provider are injected.
+  - `BudgetGuard` is the gate before a turn: daily ceilings of money and tokens for a tenant and for a
+    contact, the monthly quota, the subscription, and an optional second limit past a crossed ceiling. What
+    cannot be checked is refused, with an `UnverifiedReason`. `GuardPolicy` names every way to be less
+    strict, and `on_ledger_failure` has no default.
+  - `PlanDefinition` and `PlanCatalogue` hold a plan and the lookup; `token_cap`, `runtime_limits` and
+    `is_premium_subscription` answer from them.
+  - `OverageBiller` charges the excess of a closed period as one invoice item, at most once for each tenant
+    and period, by the terms of that period (`PeriodTerms`) and never by today's. The terms have to be
+    written down every month. Without `charge=True` it only rehearses.
+  - Money nobody can vouch for is reported under `unsettled` on every run: a claim with no known charge behind
+    it, and a debt whose subscription was deleted (`ContractGone`).
+  - `top_group_spend` ranks the group rooms that cost the most.
+- **`docs/GUARD.md`**, the contract of the guard.
+- **`LOGGING.md`** lists the events of the ledger and of the guard, and tests compare the lists with the code.
 
 ### Changed
 

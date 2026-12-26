@@ -68,3 +68,48 @@ the first half is `identity`, which carries what the caller's own `digest` retur
 | `overage_claim_unsupported` | `store` | the totals store has no claim to take, or answered something other than `True` or `False`; the overage is not claimed |
 | `outbound_usage_record_failed` | `stage`, `error` | a message left and its row was not written |
 | `entry_date_unreadable` | `identity` | a stored date could not be read and counts as absent |
+
+## The events of `guard/`
+
+`cogno_meter.guard` reads stores and decides, so it does log. `tests/unit/test_guard_log_events.py`
+compares this table with the code, both ways.
+
+- A line never carries the text of an exception (only its class), a contact id (only the digest the
+  deployment injects), a customer id, a room id, or a text somebody else wrote.
+- `ceilings` and `group` run inside a request, where the host stamps the tenant on the record. The
+  overage run walks many tenants outside any request, so its lines carry `tenant=` and `period=`.
+
+| Event | Level | When |
+| --- | --- | --- |
+| `budget_unverified` | WARNING | A turn was refused because something could not be checked; `reason` names it. |
+| `budget_ledger_error` | WARNING | A spend or token count failed or was not a number; `refused` says what followed. |
+| `budget_identity_error` | WARNING | The contact's record could not be read. |
+| `budget_excluded_spend_error` | WARNING | The excluded spend was unusable, so nothing was excluded. |
+| `budget_spend_excluded` | INFO | Part of the day's spend is not the tenant's to pay. |
+| `budget_token_ceiling` | WARNING | A daily token ceiling refused a turn. |
+| `budget_degraded_over_ceiling` | WARNING | A turn was served past the tenant's daily ceiling. |
+| `budget_degrade_exhausted` | WARNING | The ceiling and its allowance are spent; the turn was refused. |
+| `budget_quota_exempt` | INFO | An exempt tenant is past its monthly quota. |
+| `budget_on_the_house` | INFO | A maintenance turn ran at the platform's cost. |
+| `budget_maintenance_despite_plan` | INFO | A maintenance turn ran on a stopped plan. |
+| `budget_warn` | WARNING | A ceiling or the quota is 80% spent. |
+| `budget_audit_failed` | WARNING | The audit sink raised. |
+| `budget_hook_failed` | WARNING | An injected function raised or answered blank; `hook` names it. |
+| `overage_skip_platform_tenant` | INFO | An exempt tenant was not billed. |
+| `overage_skip_no_customer` | WARNING | A billable tenant has no customer at the provider. |
+| `overage_skip_no_allowance` | WARNING | A priced contract states no allowance, so nothing was billed. |
+| `overage_terms_unavailable` | ERROR | The terms of the period could not be had; the period was not charged. |
+| `overage_origin_reconcile` | INFO, WARNING | The two ledgers disagree; WARNING when the split is impossible. |
+| `overage_origin_unavailable` | ERROR | The split by key could not be read, or was empty; the period was not charged. |
+| `overage_dry_run` | INFO | What a charge would be; nothing was charged or claimed. |
+| `overage_already_billed` | INFO | The claim was taken before. |
+| `overage_billed` | INFO | An invoice item was created. |
+| `overage_charge_failed` | ERROR | A charge failed and the period was given back. |
+| `overage_unsettled` | ERROR | A charge has an unknown outcome, or its claim could not be given back. The claim stays until somebody looks it up. |
+| `overage_claim_without_charge` | ERROR | The claim was taken before and no charge is known for it: the run that took it died. |
+| `overage_contract_gone` | ERROR | The period owes money by its own terms, no charge is known for it, and the subscription was deleted. |
+| `overage_idempotency_conflict` | ERROR | The provider holds this key with other parameters. |
+| `overage_tenant_failed` | WARNING | One tenant failed; the run went on. |
+| `overage_audit_failed` | WARNING | The audit sink raised after a charge. |
+| `overage_run_done` | INFO | The counts of a whole run. |
+| `billing_groups_read_failed` | WARNING | The room ranking could not be read. |

@@ -5,6 +5,7 @@
 `cogno-meter` turns raw usage (LLM/embedding **tokens** + STT/TTS **characters**) into a bill. It used to own that arithmetic alone; it now also owns what a bill needs around it:
 
 - the **ledger** of what was used — one priced row for each call, one total for each company and period;
+- the **guard** — whether a turn may run, and the excess of a closed period charged once;
 - the customer's **subscription** — its shape, its store port, whether it is live, and what a payment provider's event does to it;
 - the **exchange rate** of the day the usage happened;
 - the **gateway** to the payment provider.
@@ -185,6 +186,77 @@ asyncio.run(main())
 What to give it, and what it asks of a durable store, is in
 [`docs/HOST_INTEGRATION.md`](docs/HOST_INTEGRATION.md).
 
+## The guard: ceilings, quota and overage
+
+`cogno_meter.guard` decides whether a turn may run, and charges the excess of a closed period once. It
+awaits the stores and the payment gateway you inject, opens no connection of its own, and brings no plan,
+price or text of yours.
+
+```python
+import asyncio
+from types import SimpleNamespace
+
+from cogno_meter.guard import (BudgetGuard, GuardPolicy, OnFailure, PlanCatalogue, PlanDefinition,
+                               QuotaExceededError)
+
+starter = PlanDefinition(
+    id="starter", label="Starter", monthly_token_limit=600_000, price_brl=0.0, overage_price=0.0,
+    is_premium=False, max_identities=50, is_multi_persona=False, has_cron_jobs=False,
+    has_cloud_audio=False, has_custom_smtp=False, has_custom_models=False, has_human_handoff=True,
+    has_proactive_chat=False, has_groups=False,
+    daily_budget_brl=4.0, identity_daily_budget_brl=0.3,
+    daily_token_cap_pct=0.25, identity_daily_token_cap_pct=0.15,
+    daily_caps_fixed=True, identity_daily_caps_fixed=True,
+    max_fc_steps=4, max_fc_tokens=8_000, max_mcp_iterations=4)
+
+
+class Tenants:
+    async def get(self, tenant_id):
+        return SimpleNamespace(settings={})
+
+
+class Contacts:
+    async def get(self, tenant_id, user_id):
+        return None                                                      # no ceiling of their own
+
+
+class Ledger:                                                            # yours: a cogno_meter.ledger.Meter
+    spent = 1.0
+
+    async def daily_spend_brl(self, *, tenant_id, identity_id):
+        return self.spent
+
+    async def daily_tokens(self, *, tenant_id, identity_id):
+        return 1_000
+
+
+class Monthly:                                                           # and its UsageStore
+    async def total(self, tenant_id, period):
+        return 20_000
+
+
+async def main():
+    ledger = Ledger()
+    guard = BudgetGuard(
+        tenants=Tenants(), identities=Contacts(), events=ledger, usage=Monthly(),
+        catalogue=PlanCatalogue({"starter": starter}, fallback_id="starter"),
+        policy=GuardPolicy(on_ledger_failure=OnFailure.REFUSE),
+        plan_id_of=lambda sub: "starter", is_expired=lambda sub: False,
+        period=lambda: "2031-04")
+    print((await guard.authorize_turn("acme")).plan_limits["plan_id"])   # starter
+    ledger.spent = 4.0
+    try:
+        await guard.authorize_turn("acme")
+    except QuotaExceededError as refusal:
+        print(refusal.reason.value)                                      # tenant_daily_budget
+
+
+asyncio.run(main())
+```
+
+The whole contract, with the table of options and the rules of an overage charge, is in
+[`docs/GUARD.md`](docs/GUARD.md).
+
 ## Boundary
 
 | Concern | Owner |
@@ -197,6 +269,7 @@ What to give it, and what it asks of a durable store, is in
 | The provider's keys, price ids, and which plan each one is | **host** |
 | The fixed fallback rate, stamping the rate on each row | **host** |
 | Usage rows, period totals, who is charged for a call, the reports | **cogno-meter** (`ledger`) |
+| Whether a turn may run, and the overage of a closed period | **cogno-meter** (`guard`) |
 | Durable stores (the ledger's tables, the subscription rows, the daily rates), when a period is billed | **host** |
 | The webhook endpoint, who may open a checkout for whom | **host** |
 | Per-tenant model overrides, BYOK key storage | **host** |
