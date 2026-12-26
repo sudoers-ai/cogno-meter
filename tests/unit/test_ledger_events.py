@@ -152,14 +152,14 @@ def test_the_row_is_built_positionally_and_the_order_is_a_contract():
         "tenant_id", "period", "stage", "model", "modality", "tokens_in", "tokens_out",
         "total_tokens", "provider_cost_usd", "identity_id", "session_id", "created_at", "chars",
         "audio_minutes", "fx_usd_brl", "is_lean", "cached_tokens", "turn_failed", "persona_id",
-        "key_origin", "skills"]
+        "key_origin", "skills", "usage_id"]
 
 
 def test_what_a_row_does_not_say_is_not_recorded_and_costs_nothing():
     """0 in ``created_at`` and in ``fx_usd_brl`` is what makes the store and the meter stamp them."""
     bare = UsageEvent("bakery-one", "2031-05", "answer", "cloud:big", "llm", 1, 2, 3)
     assert [getattr(bare, f.name) for f in fields(UsageEvent)[8:]] == [
-        0.0, "", "", 0.0, 0, 0.0, 0.0, False, 0, False, "", None, ""]
+        0.0, "", "", 0.0, 0, 0.0, 0.0, False, 0, False, "", None, "", ""]
 
 
 @pytest.mark.parametrize("column", ["tokens_in", "tokens_out", "total_tokens", "cached_tokens",

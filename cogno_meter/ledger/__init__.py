@@ -96,6 +96,7 @@ from cogno_meter.ledger.skills import (
 from cogno_meter.ledger.stores import (
     InMemoryUsageEventStore,
     InMemoryUsageStore,
+    UsageEntry,
     UsageEventStore,
     UsageStore,
     aware,
@@ -117,7 +118,7 @@ __all__ = [
     "usage_from_context", "events_by_stage", "events_from_context", "price_event", "check_event",
     "absorbed_by_platform", "brl", "current_period", "previous_period",
     # stores
-    "UsageStore", "UsageEventStore", "InMemoryUsageStore", "InMemoryUsageEventStore",
+    "UsageStore", "UsageEntry", "UsageEventStore", "InMemoryUsageStore", "InMemoryUsageEventStore",
     "maintenance_exclusion_sql", "like_prefix_pattern", "aware",
     # reports
     "SPEND_GRANULARITIES", "TIME_GRANULARITIES", "GROUP_GRANULARITIES", "StageUsage", "StageSpend",

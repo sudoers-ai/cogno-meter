@@ -94,6 +94,10 @@ class UsageEvent:
     key_origin: Optional[str] = None
     # Which skills the turn used, as one key (cogno_meter.ledger.skills). "" = not recorded.
     skills: str = ""
+    # Names this piece of usage, once inside its company. A ledger counts an id ONE time, however
+    # often it is written. It names work that was DONE: a message that is executed again spends again,
+    # and that is another id.
+    usage_id: str = ""
 
 
 def check_amounts(event: Any) -> None:

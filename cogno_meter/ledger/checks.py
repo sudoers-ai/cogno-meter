@@ -96,6 +96,12 @@ def check_text(value: Any, field: str) -> None:
         raise LedgerRefused("not_text", field)
 
 
+def check_usage_id(value: Any, field: str = "usage_id") -> None:
+    """Usage is named, so that it is counted once."""
+    if not isinstance(value, str) or not value.strip():
+        raise LedgerRefused("usage_id_missing", field)
+
+
 def check_switch(value: Any, field: str) -> None:
     """A switch is the literal ``True`` or ``False``. ``"false"`` is a true value in Python."""
     if not isinstance(value, bool):

@@ -17,8 +17,8 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
-from typing import (TYPE_CHECKING, Callable, Collection, Iterator, Optional, Protocol, Sequence,
-                    runtime_checkable)
+from typing import (TYPE_CHECKING, Callable, Collection, Iterable, Iterator, Optional, Protocol,
+                    Sequence, Tuple, TypeVar, runtime_checkable)
 
 from cogno_meter.ledger.breakdown import (
     GROUP_GRANULARITIES,
@@ -42,6 +42,7 @@ from cogno_meter.ledger.checks import (
     check_positive,
     check_summable,
     check_switch,
+    check_usage_id,
     names,
 )
 from cogno_meter.ledger.errors import LedgerRefused
@@ -50,6 +51,11 @@ from cogno_meter.ledger.rules import LedgerRules
 
 if TYPE_CHECKING:
     from cogno_meter.ledger.skills import SkillCostBreakdown
+
+_T = TypeVar("_T")
+#: ``(company, usage id)``, and what was counted under it: tokens, and the cost at the provider.
+_Name = Tuple[str, str]
+_Amount = Tuple[int, float]
 
 #: A rolling day, in seconds.
 DAY_S = 86_400.0
@@ -87,6 +93,16 @@ def aware(moment: Optional[datetime], field: str = "onboarded_at") -> Optional[d
     return moment
 
 
+@dataclass(frozen=True)
+class UsageEntry:
+    """What one piece of usage adds to a period's total."""
+
+    usage_id: str
+    billable_tokens: int
+    provider_cost_usd: float
+    provider_cost_brl: float = 0.0
+
+
 @runtime_checkable
 class UsageStore(Protocol):
     """The totals, by billing ``scope`` (the company) and ``period``.
@@ -95,8 +111,20 @@ class UsageStore(Protocol):
     counted as written. To be billed from, a store also answers ``provider_cost_usd(scope,
     period)``, as :class:`InMemoryUsageStore` does."""
 
+    async def add_once(self, scope: str, period: str, entries: "Sequence[UsageEntry]") -> None:
+        """Add every entry whose ``usage_id`` this ``scope`` has not counted, in ANY period, and skip
+        the others: a call is repeated when its answer was lost, and that can be after midnight.
+
+        One transaction with the record of the ids, all of it or none: an id kept without its amount is
+        usage nobody pays for, and an amount without its id is one that can be charged twice. An id that
+        comes back with another amount is refused, never skipped: two pieces of work share it."""
+        ...
+
     async def add(self, scope: str, period: str, *, billable_tokens: int,
-                  provider_cost_usd: float, provider_cost_brl: float = 0.0) -> None: ...
+                  provider_cost_usd: float, provider_cost_brl: float = 0.0) -> None:
+        """Add, whoever is asking and however often. Only a meter that takes usage with no id
+        (``unidentified_writes``) writes through it."""
+        ...
 
     async def total(self, scope: str, period: str) -> int: ...
 
@@ -122,6 +150,23 @@ class _Total:
     overage_billed: bool = False
 
 
+def _first_time(items: "Iterable[tuple[_T, Optional[_Name], _Amount]]",
+                held: "dict[_Name, _Amount]") -> "tuple[list[_T], dict[_Name, _Amount]]":
+    """The items no ledger holds, and what their ids name. An item with no name is always new."""
+    fresh: "list[_T]" = []
+    named: "dict[_Name, _Amount]" = {}
+    for item, name, amount in items:
+        if name is not None:
+            before = held.get(name, named.get(name))
+            if before is not None:
+                if before != amount:
+                    raise LedgerRefused("usage_id_reused", "usage_id")
+                continue
+            named[name] = amount
+        fresh.append(item)
+    return fresh, named
+
+
 class InMemoryUsageStore:
     """A dict-backed :class:`UsageStore`.
 
@@ -130,11 +175,31 @@ class InMemoryUsageStore:
     def __init__(self, *, unchecked: bool = False) -> None:
         check_switch(unchecked, "unchecked")
         self._by_key: "dict[tuple[str, str], _Total]" = {}
+        self._counted: "dict[_Name, _Amount]" = {}
         self._unchecked = unchecked
+
+    async def add_once(self, scope: str, period: str, entries: "Sequence[UsageEntry]") -> None:
+        key = self._key(scope, period)
+        for e in entries:
+            check_usage_id(e.usage_id)
+            self._amounts(e.billable_tokens, e.provider_cost_usd, e.provider_cost_brl)
+        fresh, named = _first_time(
+            [(e, (scope, e.usage_id), (e.billable_tokens, e.provider_cost_usd)) for e in entries],
+            self._counted)
+        advance = (sum(e.billable_tokens for e in fresh), sum(e.provider_cost_usd for e in fresh),
+                   sum(e.provider_cost_brl for e in fresh))
+        self._amounts(*advance)
+        self._counted.update(named)
+        self._advance(key, *advance)
 
     async def add(self, scope: str, period: str, *, billable_tokens: int,
                   provider_cost_usd: float, provider_cost_brl: float = 0.0) -> None:
         key = self._key(scope, period)
+        self._amounts(billable_tokens, provider_cost_usd, provider_cost_brl)
+        self._advance(key, billable_tokens, provider_cost_usd, provider_cost_brl)
+
+    def _amounts(self, billable_tokens: int, provider_cost_usd: float,
+                 provider_cost_brl: float) -> None:
         if not self._unchecked:
             check_count(billable_tokens, "billable_tokens", most=MAX_TOTAL)
             check_number(provider_cost_usd, "provider_cost_usd", most=MAX_TOTAL_AMOUNT)
@@ -143,6 +208,9 @@ class InMemoryUsageStore:
                              (provider_cost_usd, "provider_cost_usd"),
                              (provider_cost_brl, "provider_cost_brl")):
             check_summable(value, field)
+
+    def _advance(self, key: "tuple[str, str]", billable_tokens: int, provider_cost_usd: float,
+                 provider_cost_brl: float) -> None:
         led = self._by_key.setdefault(key, _Total())
         led.billable_tokens += billable_tokens
         led.provider_cost_usd += provider_cost_usd
@@ -185,7 +253,11 @@ class UsageEventStore(Protocol):
     it covers everything the company has."""
 
     async def record_many(self, events: "Sequence[UsageEvent]") -> None:
-        """Write every row, or raise having written none."""
+        """Write every row, or raise having written none.
+
+        A row whose ``(tenant_id, usage_id)`` is already held is SKIPPED: a unique index, and an insert
+        that does nothing on conflict. One that comes back with another amount is refused. A row with
+        no id is written every time."""
         ...
 
     async def by_stage(self, tenant_id: str, *, period: Optional[str] = None,
@@ -266,6 +338,7 @@ class InMemoryUsageEventStore:
 
     def __init__(self, rules: LedgerRules, *, clock: "Callable[[], float]" = time.time) -> None:
         self._events: "list[UsageEvent]" = []
+        self._held: "dict[_Name, _Amount]" = {}
         self._rules = rules
         self._clock = clock
         self._checked = rules.unchecked is not True
@@ -275,6 +348,10 @@ class InMemoryUsageEventStore:
         now = self._clock()
         for e in rows:
             (check_event if self._checked else check_summed)(e)
+        rows, named = _first_time(
+            [(e, (e.tenant_id, e.usage_id) if e.usage_id else None,
+              (e.total_tokens, e.provider_cost_usd)) for e in rows], self._held)
+        self._held.update(named)
         for e in rows:
             if not e.created_at:
                 e.created_at = now

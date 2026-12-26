@@ -128,13 +128,13 @@ def test_a_refusal_never_repeats_the_value():
 def test_a_failed_write_says_what_is_already_written_and_names_no_company():
     lost = (UsageEvent("florist-two", "2031-05", "answer", "m1", "llm", 1, 2, 3),) * 4
     err = LedgerWriteError(failed="rows", totals_written=(("florist-two", "2031-05"),), rows=lost,
-                           error_class="TimeoutError")
-    assert not err.nothing_written
+                           error_class="TimeoutError", repeatable=True)
+    assert not err.nothing_written and err.repeatable
     assert (err.rows, err.rows_missing) == (lost, 4)
     assert str(err) == ("the rows write failed (TimeoutError): 1 period total(s) had already "
                         "advanced and 4 fine row(s) were not written")
-    assert LedgerWriteError(failed="totals", totals_written=(), rows=(),
-                            error_class="OSError").nothing_written
+    assert LedgerWriteError(failed="totals", totals_written=(), rows=(), error_class="OSError",
+                            repeatable=False).nothing_written
 
 
 # ── periods ───────────────────────────────────────────────────────────────────────────────

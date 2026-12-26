@@ -15,6 +15,7 @@ from cogno_meter.ledger import (
     RoomRules,
     StageRules,
     StageSpend,
+    UsageEntry,
     UsageEvent,
     UsageEventStore,
     UsageStore,
@@ -98,6 +99,50 @@ async def test_a_total_never_takes_what_is_no_amount(wrong, field):
     else:                                                                  # what is no amount does not
         assert (await refused(loose.add(**{**good, **wrong})))[1] == field
         assert await loose.provider_cost_brl("bakery-one", MONTH) == 0
+
+
+def entry(usage_id="u1", tokens=10, usd=1.0, brl=5.0) -> UsageEntry:
+    return UsageEntry(usage_id, tokens, usd, brl)
+
+
+async def test_a_total_counts_an_id_once_in_any_period():
+    store = InMemoryUsageStore()
+    await store.add_once("bakery-one", MONTH, [entry("u1"), entry("u2", 5), entry("u1")])
+    for period in (MONTH, "2031-06"):                      # repeated, and repeated after midnight
+        await store.add_once("bakery-one", period, [entry("u1", brl=9.0), entry("u2", 5)])
+    assert (await store.total("bakery-one", MONTH), await store.total("bakery-one", "2031-06")) == (15, 0)
+    assert (await store.provider_cost_usd("bakery-one", MONTH),
+            await store.provider_cost_brl("bakery-one", MONTH)) == (2.0, 10.0)
+    await store.add_once("florist-two", MONTH, [entry("u1", 7)])               # another company's u1
+    assert await store.total("florist-two", MONTH) == 7
+
+
+@pytest.mark.parametrize("unchecked", [False, True])
+@pytest.mark.parametrize("bad, code", [
+    (entry("u1", 11), "usage_id_reused"), (entry("u1", 10, 1.5), "usage_id_reused"),
+    (entry(""), "usage_id_missing"), (entry(" "), "usage_id_missing"), (entry(None), "usage_id_missing"),
+    (entry("u9", -1), "negative"), (entry("u9", 1, math.nan), "not_finite")],
+    ids=["tokens", "cost", "empty", "blank", "none", "negative", "nan"])
+async def test_a_total_takes_all_the_entries_or_none(bad, code, unchecked):
+    store = InMemoryUsageStore(unchecked=unchecked)
+    await store.add_once("bakery-one", MONTH, [entry("u1")])
+    assert (await refused(store.add_once("bakery-one", MONTH, [entry("u2"), bad])))[0] == code
+    assert await store.total("bakery-one", MONTH) == 10
+    await store.add_once("bakery-one", MONTH, [entry("u2")])                   # and u2 is not lost
+    assert await store.total("bakery-one", MONTH) == 20
+
+
+@pytest.mark.parametrize("rules", [RULES, AS_GIVEN], ids=["checked", "unchecked"])
+async def test_the_fine_ledger_holds_an_id_once(rules):
+    store = await ledger(row(usage_id="u1"), row(usage_id="u1"), rules=rules)
+    await store.record_many([row(usage_id="u1", created_at=0.0), row(usage_id="u2")])
+    await store.record_many([row(usage_id="u1", tenant_id="florist-two", total_tokens=4)])
+    assert (await store.by_stage("bakery-one"))[0].count == 2
+    for other in (row(usage_id="u1", total_tokens=11), row(usage_id="u1", provider_cost_usd=2.0)):
+        assert await refused(store.record_many([row(usage_id="u3"), other])) == (
+            "usage_id_reused", "usage_id")
+    await store.record_many([row(), row()])                                    # no id: written each time
+    assert (await store.by_stage("bakery-one"))[0].count == 4
 
 
 async def test_totals_of_nobody_are_not_zero_they_are_refused():

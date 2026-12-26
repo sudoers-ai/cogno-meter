@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 import logging
 import math
 import random
@@ -44,6 +45,9 @@ BOOK = PriceBook.from_mapping({
     "embedding": {"cloud:vec": 0.5}})
 
 
+IDS = itertools.count(1)
+
+
 def call(stage="answer", tokens_in=1_000_000, tokens_out=0, embedding_tokens=0, model="cloud:big"):
     return SimpleNamespace(stage=stage, model=model, tokens_in=tokens_in, tokens_out=tokens_out,
                            embedding_tokens=embedding_tokens)
@@ -55,7 +59,8 @@ def turn(*calls, **more):
 
 def row(**changes) -> UsageEvent:
     base = dict(tenant_id=US, period=MONTH, stage="speech", model="cloud:big", modality="llm",
-                tokens_in=1_000_000, tokens_out=0, total_tokens=1_000_000)
+                tokens_in=1_000_000, tokens_out=0, total_tokens=1_000_000,
+                usage_id=f"job-{next(IDS)}")
     return UsageEvent(**{**base, **changes})
 
 
@@ -72,6 +77,14 @@ class Rate:
         return answer
 
 
+class EachTurnIsNew(Meter):
+    """Names every turn it is not given a name for."""
+
+    async def record_turn(self, *args, **kwargs):
+        kwargs.setdefault("usage_id", f"turn-{next(IDS)}")
+        return await super().record_turn(*args, **kwargs)
+
+
 class Books:
     """A meter and its two stores."""
 
@@ -80,7 +93,7 @@ class Books:
         self.fine = events or InMemoryUsageEventStore(rules, clock=lambda: NOW)
         defaults = dict(rules=rules, book=BOOK, embedding_model="cloud:vec", fallback_rate=3.0,
                         period_fn=lambda: MONTH)
-        self.meter = Meter(self.totals, events=self.fine if fine else None,
+        self.meter = EachTurnIsNew(self.totals, events=self.fine if fine else None,
                            **{**defaults, **options})
 
     async def total(self, scope=US, period=MONTH):
@@ -523,11 +536,11 @@ class Totals(InMemoryUsageStore):
         super().__init__()
         self.calls, self.fail_at = 0, fail_at
 
-    async def add(self, *args, **kwargs):
+    async def add_once(self, *args, **kwargs):
         self.calls += 1
         if self.calls == self.fail_at:
             raise OSError("could not reach postgres://owner:hunter2@db")
-        await super().add(*args, **kwargs)
+        await super().add_once(*args, **kwargs)
 
 
 class Fine(InMemoryUsageEventStore):
@@ -538,7 +551,7 @@ class Fine(InMemoryUsageEventStore):
 
 
 class NotEvenAsync(InMemoryUsageStore):
-    def add(self, *args, **kwargs):                                        # type: ignore[override]
+    def add_once(self, *args, **kwargs):                                   # type: ignore[override]
         raise OSError("hunter2")
 
 
@@ -589,6 +602,173 @@ async def test_the_rows_that_were_not_written_come_back():
     books.fine.__class__ = InMemoryUsageEventStore
     await books.meter.record_unbilled_events(lost, tenant_id=US)
     assert len(await books.rows()) == 2 and (await books.total())[0] == 2_000_000
+
+
+# ── the same usage, reported again ────────────────────────────────────────────────────────
+def loses_the_answer(store, write, times=1):
+    """The write goes through, and the connection is gone before the store can say so."""
+    real, left = getattr(store, write), [times]
+
+    async def commits_and_raises(*args, **kwargs):
+        await real(*args, **kwargs)
+        if left[0]:
+            left[0] -= 1
+            raise ConnectionError("could not reach postgres://owner:hunter2@db")
+    setattr(store, write, commits_and_raises)
+
+
+@pytest.mark.parametrize("rules", [RULES, AS_GIVEN], ids=["checked", "unchecked"])
+@pytest.mark.parametrize("ledger_, write", [("totals", "add_once"), ("fine", "record_many")],
+                         ids=["totals", "rows"])
+async def test_a_turn_reported_again_is_counted_once(ledger_, write, rules):
+    """A million tokens. The answer to the write is lost, the call is made again, and then the message
+    is delivered twice."""
+    books = Books(rules=rules)
+    loses_the_answer(getattr(books, ledger_), write)
+    with pytest.raises(LedgerWriteError) as caught:
+        await books.meter.record_turn(US, turn(), usage_id="run-1")
+    assert caught.value.repeatable
+    for _ in range(3):
+        again = await books.meter.record_turn(US, turn(), usage_id="run-1")
+        assert (again.billable_tokens, again.provider_cost_usd) == (1_000_000, 1.0)
+    assert await books.total() == (1_000_000, 1.0, 4.0) and len(await books.rows()) == 1
+    assert await books.meter.daily_tokens(tenant_id=US) == 1_000_000       # and the day is known
+    await books.meter.record_turn(US, turn(), usage_id="run-2")            # it ran again: it spent again
+    assert (await books.total())[0] == 2_000_000
+
+
+@pytest.mark.parametrize("record", ["record_events", "record_unbilled_events", "record_mixed_events"])
+async def test_rows_reported_again_are_counted_once(record):
+    books = Books()
+    write = "record_many" if record == "record_unbilled_events" else "add_once"
+    loses_the_answer(books.fine if write == "record_many" else books.totals, write)
+    company = {} if record == "record_mixed_events" else {"tenant_id": US}
+    done = [row(usage_id="job-a", stage="speech"), row(usage_id="job-b", stage="vision")]
+    with pytest.raises(LedgerWriteError):
+        await getattr(books.meter, record)(done, **company)
+    for again in (done, done[:1], [*done, row(usage_id="job-c")]):         # whole, in part, with more
+        await getattr(books.meter, record)(again, **company)
+    assert (await books.total())[0] == (0 if record == "record_unbilled_events" else 3_000_000)
+    assert sorted(e.usage_id for e in await books.rows()) == ["job-a", "job-b", "job-c"]
+
+
+async def test_the_rows_that_came_back_can_go_through_either_door():
+    books = Books(totals=Totals(1))
+    with pytest.raises(LedgerWriteError) as caught:
+        await books.meter.record_turn(US, turn(call(), call(stage="plan")), usage_id="run-1")
+    await books.meter.record_events(caught.value.rows, tenant_id=US)
+    await books.meter.record_turn(US, turn(call(), call(stage="plan")), usage_id="run-1")
+    assert (await books.total())[0] == 2_000_000 and len(await books.rows()) == 2
+
+
+async def test_a_turn_reported_again_after_the_month_ended_stays_in_its_month():
+    month = [MONTH]
+    books = Books(period_fn=lambda: month[0])
+    await books.meter.record_turn(US, turn(), usage_id="run-1")
+    month[0] = "2031-06"
+    await books.meter.record_turn(US, turn(), usage_id="run-1")
+    assert ((await books.total())[0], (await books.total(period="2031-06"))[0]) == (1_000_000, 0)
+
+
+async def test_work_done_twice_under_one_id_is_refused_and_not_dropped():
+    """The message was executed again and spent something else: no ledger may swallow that."""
+    books = Books()
+    await books.meter.record_turn(US, turn(), usage_id="message-9")
+    with pytest.raises(LedgerWriteError) as caught:
+        await books.meter.record_turn(US, turn(call(tokens_in=3_000_000)), usage_id="message-9")
+    assert (caught.value.error_class, caught.value.rows[0].total_tokens) == ("LedgerRefused", 3_000_000)
+    assert not caught.value.repeatable                                     # it would be refused again
+    assert (await books.total())[0] == 1_000_000
+    assert await books.meter.daily_tokens(tenant_id=US) is None            # said, and stricter
+
+
+@pytest.mark.parametrize("rules", [RULES, AS_GIVEN], ids=["checked", "unchecked"])
+@pytest.mark.parametrize("nameless", ["", "  ", None, 7], ids=["empty", "blank", "none", "number"])
+async def test_usage_with_no_id_is_refused(nameless, rules):
+    books, missing = Books(rules=rules), ("usage_id_missing", "usage_id")
+    assert await arefused(books.meter.record_turn(US, turn(), usage_id=nameless)) == missing
+    rows = [row(), row(usage_id=nameless)]
+    assert await arefused(books.meter.record_events(rows, tenant_id=US)) == missing
+    assert await arefused(books.meter.record_unbilled_events(rows, tenant_id=US)) == missing
+    assert await arefused(books.meter.record_mixed_events(rows)) == missing
+    assert await books.empty()
+
+
+async def test_counting_usage_with_no_id_is_an_option():
+    books = Books(unidentified_writes=True)
+    loses_the_answer(books.totals, "add")
+    with pytest.raises(LedgerWriteError) as caught:
+        await books.meter.record_turn(US, turn(), usage_id="")
+    assert not caught.value.repeatable
+    await books.meter.record_turn(US, turn(), usage_id="")
+    await books.meter.record_events([row(usage_id="")], tenant_id=US)
+    assert (await books.total())[0] == 3_000_000                           # the first one, twice
+    for almost in (1, "yes", None):
+        assert refused(Books, unidentified_writes=almost) == ("not_a_switch", "unidentified_writes")
+
+
+def test_a_store_that_counts_blindly_is_an_option():
+    class Blind:
+        async def add(self, *args, **kwargs):
+            pass
+    assert refused(Books, totals=Blind()) == ("counts_blindly", "store")
+    Books(totals=Blind(), unidentified_writes=True)
+
+
+async def test_two_companies_can_use_one_id():
+    """The platform absorbs a call of each, and both turns are called the same."""
+    books = Books(platform_stages={"shadow"}, platform_tenant="platform")
+    for company in (US, THEM, US):
+        await books.meter.record_turn(company, turn(call(), call(stage="shadow")), usage_id="run-1")
+    assert [len(await books.rows(c)) for c in (US, THEM, "platform")] == [1, 1, 2]
+    assert ((await books.total())[0], (await books.total(THEM))[0]) == (1_000_000, 1_000_000)
+
+
+async def test_a_row_lost_twice_is_one_missing_row():
+    books = Books(events=Fine(RULES))
+    for _ in range(2):
+        with pytest.raises(LedgerWriteError):
+            await books.meter.record_turn(US, turn(), usage_id="run-1")
+    books.fine.__class__ = InMemoryUsageEventStore
+    await books.meter.record_turn(US, turn(), usage_id="run-1")
+    assert await books.meter.daily_spend_brl(tenant_id=US) == 4.0
+
+
+@pytest.mark.parametrize("seed", range(20))
+async def test_a_ledger_with_a_bad_connection_ends_with_what_was_used(seed):
+    rnd = random.Random(seed)
+    books = Books(clock=lambda: NOW)
+    for store, write in ((books.totals, "add_once"), (books.fine, "record_many")):
+        real = getattr(store, write)
+
+        async def flaky(*args, _real=real):
+            if rnd.random() < 0.3:
+                raise ConnectionError("before")
+            await _real(*args)
+            if rnd.random() < 0.3:
+                raise ConnectionError("after")
+        setattr(store, write, flaky)
+    used = {f"run-{n}": rnd.randrange(1, 900) for n in range(30)}
+    owed = [name for name in used for _ in range(rnd.randrange(1, 4))]
+    rnd.shuffle(owed)
+    while owed:
+        name = owed.pop(0)
+        try:
+            await books.meter.record_turn(US, turn(call(tokens_in=used[name])), usage_id=name)
+        except LedgerWriteError as err:
+            assert err.repeatable
+            owed.append(name)
+    assert (await books.total())[0] == sum(used.values())
+    assert sorted(e.total_tokens for e in await books.rows()) == sorted(used.values())
+    assert await books.meter.daily_tokens(tenant_id=US) == sum(used.values())
+
+
+async def test_a_message_reported_again_is_one_message():
+    books = Books()
+    for usage_id in ("m1", "m1", "m2", "", ""):
+        assert await record_outbound(books.meter.record_events, tenant_id=US, stage="reminder",
+                                     text="hi", usage_id=usage_id) is True
+    assert len(await books.rows()) == 4                                    # each unnamed one is its own
 
 
 async def served(meter, *, ceiling, turns=100):
@@ -666,10 +846,10 @@ async def test_every_way_a_write_can_be_lost_leaves_the_day_unknown():
     for books, error in ((Books(events=cancelled), asyncio.CancelledError),
                          (Books(totals=Totals(1)), LedgerWriteError)):
         with pytest.raises(error):
-            await books.meter.record_turn(US, turn())
+            await books.meter.record_turn(US, turn(), usage_id="run-1")
         assert await books.meter.daily_spend_brl(tenant_id=US) is None
-    # Neither ledger holds the last one: the whole call may be repeated, and then the day is known.
-    await books.meter.record_turn(US, turn())
+    # Made again, the call is written, and then the day is known.
+    await books.meter.record_turn(US, turn(), usage_id="run-1")
     assert await books.meter.daily_spend_brl(tenant_id=US) == 4.0
 
 
@@ -876,7 +1056,7 @@ class Lax:
     async def _yes(self, *_args, **_kwargs):
         return True
 
-    add = total = claim_overage_billing = release_overage_billing = by_stage = origin_tokens = _yes
+    add_once = total = claim_overage_billing = release_overage_billing = by_stage = origin_tokens = _yes
 
 
 async def test_the_meter_asks_whose_even_when_the_store_does_not():
@@ -903,7 +1083,7 @@ async def test_a_store_that_cannot_promise_once_is_never_charged_from(caplog):
         async def total(self, scope, period):
             return 5
 
-    books = Books(totals=Old())
+    books = Books(totals=Old(), unidentified_writes=True)
     assert await books.meter.claim_overage(US, MONTH) is False
     await books.meter.release_overage(US, MONTH)
     assert (await books.meter.bill(US, Plan("p", 1, 0.0))).provider_cost_usd == 0.0

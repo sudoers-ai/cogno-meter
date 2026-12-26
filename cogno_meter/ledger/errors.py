@@ -36,6 +36,9 @@ REFUSALS: "dict[str, str]" = {
     "unknown_modality": "nothing says what a call of this modality costs",
     "rooms_unknown": "this cut needs LedgerRules.rooms",
     "model_missing": "a model name is required: a blank one is priced at zero",
+    "usage_id_missing": "it is required: without one, usage reported twice is counted twice",
+    "usage_id_reused": "it was already given to usage of another amount",
+    "counts_blindly": "it has no add_once, so it cannot tell usage it already counted",
     "no_plan": "a hard limit needs a way to read the plan",
 }
 
@@ -59,20 +62,23 @@ class LedgerWriteError(RuntimeError):
     failure can leave one ahead of the other. Whoever catches this has to know which:
 
     * ``failed`` — ``"totals"`` or ``"rows"``: the write that raised;
-    * ``totals_written`` — the ``(company, period)`` totals that HAD advanced before it. Empty
-      means neither ledger holds this usage, and the whole call may be repeated. Not empty means
-      they already count it: repeating the call would count it twice;
+    * ``repeatable`` — the whole call may be made again, with the same usage ids, and as often as it
+      takes: what a ledger already holds is not counted again. ``False`` when the store REFUSED the
+      usage, and will again, or when the meter takes usage with no id: repeating a call can then count
+      it twice, whatever the rest says;
+    * ``totals_written`` — the ``(company, period)`` totals that HAD advanced before it. Empty means
+      neither ledger is KNOWN to hold this usage;
     * ``rows`` — the fine rows that were not written, priced and stamped, so that they can be kept
       and written later (:meth:`Meter.record_unbilled_events` when the totals already count them).
       They name people: they are not in the message, and do not belong in a log;
     * ``rows_missing`` — how many they are;
     * ``error_class`` — the class of the store's own error. Its text is not here.
 
-    Whether the write that raised was undone is the store's promise and not something this can
-    know: one that commits and then loses the connection raises too."""
+    Whether the write that raised was undone is not something this can know: a store that commits and
+    then loses the connection raises too. That is what the ids are for."""
 
     def __init__(self, *, failed: str, totals_written: "tuple[tuple[str, str], ...]",
-                 rows: "tuple[UsageEvent, ...]", error_class: str) -> None:
+                 rows: "tuple[UsageEvent, ...]", error_class: str, repeatable: bool) -> None:
         super().__init__(
             f"the {failed} write failed ({error_class}): {len(totals_written)} period total(s) had "
             f"already advanced and {len(rows)} fine row(s) were not written")
@@ -81,6 +87,7 @@ class LedgerWriteError(RuntimeError):
         self.rows = rows
         self.rows_missing = len(rows)
         self.error_class = error_class
+        self.repeatable = repeatable
 
     @property
     def nothing_written(self) -> bool:

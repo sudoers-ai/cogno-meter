@@ -11,6 +11,8 @@ Three things it promises about money:
 * usage is written for the company that was PASSED, and a row that names another one is refused
   before anything is written;
 * the totals advance by exactly what the fine rows carry;
+* usage is counted once, however often it is reported: each row has a
+  :attr:`~cogno_meter.ledger.events.UsageEvent.usage_id`, and neither ledger takes one twice;
 * a write that failed raises (:class:`~cogno_meter.ledger.errors.LedgerWriteError`), says which of
   the two ledgers already holds the usage, and hands back the rows that were not written;
 * a daily ceiling that asks the METER never takes such a row for zero: for a day the answer is
@@ -24,6 +26,7 @@ import logging
 import math
 import re
 import time
+import uuid
 from dataclasses import astuple, dataclass, field, replace
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -41,6 +44,7 @@ from cogno_meter.ledger.checks import (
     check_period,
     check_positive,
     check_switch,
+    check_usage_id,
     names,
 )
 from cogno_meter.ledger.errors import LedgerRefused, LedgerWriteError
@@ -58,7 +62,7 @@ from cogno_meter.ledger.events import (
 from cogno_meter.ledger.periods import current_period
 from cogno_meter.ledger.rules import LedgerRules
 from cogno_meter.ledger.skills import turn_skill_key
-from cogno_meter.ledger.stores import DAY_S, UsageEventStore, UsageStore
+from cogno_meter.ledger.stores import DAY_S, UsageEntry, UsageEventStore, UsageStore
 from cogno_meter.pricing import PriceBook
 from cogno_meter.types import Bill, Plan
 
@@ -125,11 +129,12 @@ class ExtraEvents(Protocol):
 
 @dataclass(frozen=True)
 class LedgerWrite:
-    """What a call to the meter wrote."""
+    """What a call to the meter wrote, now or the first time it was made."""
 
-    #: The ``(company, period)`` totals that advanced.
+    #: The ``(company, period)`` totals the call's usage is in. A call repeated after its month ended
+    #: names the new one, and its usage stays in the old.
     totals: "tuple[tuple[str, str], ...]" = ()
-    #: Fine rows written. 0 with no fine ledger.
+    #: Fine rows held. 0 with no fine ledger.
     rows: int = 0
 
 
@@ -153,6 +158,7 @@ class _Total:
     tokens: int = 0
     usd: float = 0.0
     brl: float = 0.0
+    entries: "list[UsageEntry]" = field(default_factory=list)
 
 
 class _Unwritten:
@@ -164,7 +170,10 @@ class _Unwritten:
 
     @staticmethod
     def _usage(row: UsageEvent) -> tuple:
-        """What was spent, by whom and on what. Not when it was written, nor the rate of that day."""
+        """The row's id. Without one: what was spent, by whom and on what, and not when it was written
+        nor the rate of that day."""
+        if row.usage_id:
+            return row.tenant_id, row.usage_id
         return astuple(replace(row, created_at=0.0, fx_usd_brl=0.0))
 
     def keep(self, rows: "Sequence[UsageEvent]") -> "tuple[UsageEvent, ...]":
@@ -172,7 +181,10 @@ class _Unwritten:
         kept = tuple(replace(e, created_at=e.created_at or now) for e in rows)
         self._forget(now - DAY_S)
         for e in kept:
-            self._rows.setdefault(self._usage(e), []).append(e)
+            same = self._rows.setdefault(self._usage(e), [])
+            if e.usage_id:                       # the same row, lost once more
+                same.clear()
+            same.append(e)
         return kept
 
     def written(self, rows: "Sequence[UsageEvent]") -> None:
@@ -210,6 +222,10 @@ class Meter:
     A daily ceiling reads :meth:`daily_spend_brl` and :meth:`daily_tokens` HERE and not in the store,
     which cannot know of a row it did not take. ``clock`` (epoch seconds) says what a day is.
 
+    ``unidentified_writes=True`` takes usage that has no ``usage_id``, and adds to the totals through
+    :meth:`UsageStore.add`, which keeps no ids. Unsafe: usage reported twice, by a retry after a lost
+    answer or by a message delivered again, is charged twice.
+
     ``raw_store_errors=True`` lets a store's own exception through instead of a
     :class:`LedgerWriteError`. Unsafe: its text may carry an address or a credential, and nothing
     says which ledger holds the usage."""
@@ -234,12 +250,16 @@ class Meter:
         hard_limit: bool = False,
         no_allowance_is_unlimited: bool = False,
         raw_store_errors: bool = False,
+        unidentified_writes: bool = False,
         clock: "Callable[[], float]" = time.time,
     ) -> None:
         check_positive(fallback_rate, "fallback_rate", most=MAX_RATE)
         for value, name in ((hard_limit, "hard_limit"), (raw_store_errors, "raw_store_errors"),
-                            (no_allowance_is_unlimited, "no_allowance_is_unlimited")):
+                            (no_allowance_is_unlimited, "no_allowance_is_unlimited"),
+                            (unidentified_writes, "unidentified_writes")):
             check_switch(value, name)
+        if not unidentified_writes and not callable(getattr(store, "add_once", None)):
+            raise LedgerRefused("counts_blindly", "store")
         if not isinstance(embedding_model, str) or not embedding_model.strip():
             raise LedgerRefused("model_missing", "embedding_model")
         if hard_limit and plan_for is None:
@@ -263,6 +283,7 @@ class Meter:
         self._hard_limit = hard_limit
         self._no_allowance_is_unlimited = no_allowance_is_unlimited
         self._raw_store_errors = raw_store_errors
+        self._identified = not unidentified_writes
         self._checked = rules.unchecked is not True
         self._unwritten = _Unwritten(clock)
 
@@ -288,10 +309,14 @@ class Meter:
         return await self._store.total(scope, self._period_fn()) < limit
 
     # ── writing ───────────────────────────────────────────────────────────────────────────
-    async def record_turn(self, tenant_id: str, ctx: MeteredTurn, *, identity_id: str = "",
-                          session_id: str = "", started_at: float = 0.0,
+    async def record_turn(self, tenant_id: str, ctx: MeteredTurn, *, usage_id: str = "",
+                          identity_id: str = "", session_id: str = "", started_at: float = 0.0,
                           turn_failed: bool = False) -> TurnUsage:
         """Record one finished turn for ``tenant_id``.
+
+        ``usage_id`` names this EXECUTION of the turn, and is required: recorded again under it, the
+        turn is not counted again. Make it when the turn runs. The id of the message will not do where a
+        message can be executed twice: the second run spends too, and is refused under the first's id.
 
         ``started_at`` (epoch seconds) is when the turn STARTED, and every row carries it: a turn's
         rows then share one instant, and a turn that changes something about the customer is filed
@@ -302,6 +327,8 @@ class Meter:
         if self._checked:
             check_company(tenant_id)
             check_number(started_at or 0.0, "started_at", most=MAX_INSTANT)
+        if self._identified:
+            check_usage_id(usage_id)
         period = self._period_fn()
         if self._checked:
             check_period(period)
@@ -335,6 +362,10 @@ class Meter:
                 absorbed_by_platform(rows, platform_tenant=self._platform_tenant)
         events = [e for rows in by_stage for e in rows] + [e for rows in extra for e in rows]
         self._label(events, facts, started_at=started_at, turn_failed=turn_failed)
+        if usage_id:
+            # The company is in it, with its length: the platform's rows come from several.
+            for n, e in enumerate(events):
+                e.usage_id = e.usage_id or f"{len(tenant_id)}:{tenant_id}:{usage_id}:{n}"
         if self._checked:
             for e in events:
                 check_event(e)
@@ -343,11 +374,16 @@ class Meter:
         if events:
             # Stamped first: the total in BRL is the sum of what the company's own rows carry.
             await self._stamp_rate(events)
-            provider_brl = sum(brl(e, self._rules) for e in charged)
+            in_brl = [brl(e, self._rules) for e in charged]
+            provider_brl = sum(in_brl)
         else:
-            provider_brl = provider_usd * (await self._todays_rate() or self._fallback_rate)
-        await self._write([((tenant_id, period), _Total(billable, provider_usd, provider_brl))],
-                          events)
+            rate = await self._todays_rate() or self._fallback_rate
+            in_brl = [e.provider_cost_usd * rate for e in charged]
+            provider_brl = provider_usd * rate
+        total = _Total(billable, provider_usd, provider_brl, [
+            UsageEntry(e.usage_id, e.total_tokens, e.provider_cost_usd, cost)
+            for e, cost in zip(charged, in_brl)])
+        await self._write([((tenant_id, period), total)], events)
         kept = self._events is not None
         return TurnUsage(billable_tokens=billable, provider_cost_usd=provider_usd,
                          stage_rows=by_stage if kept else [],
@@ -358,8 +394,9 @@ class Meter:
                             tenant_id: str) -> LedgerWrite:
         """Record usage spent OUTSIDE a turn, for ``tenant_id``, in both ledgers.
 
-        The rows are priced here: whoever spends builds the row, the meter puts the money on it. A
-        row that names another company refuses the whole call, and nothing is written."""
+        The rows are priced here: whoever spends builds the row, names it (``usage_id``), and the
+        meter puts the money on it. A row that names another company, or has no id, refuses the whole
+        call, and nothing is written."""
         rows = list(events)
         self._only(rows, tenant_id)
         return await self._record(rows)
@@ -396,7 +433,9 @@ class Meter:
             acc = totals.setdefault((e.tenant_id, e.period or self._period_fn()), _Total())
             acc.tokens += e.total_tokens
             acc.usd += e.provider_cost_usd
-            acc.brl += brl(e, self._rules)
+            cost = brl(e, self._rules)
+            acc.brl += cost
+            acc.entries.append(UsageEntry(e.usage_id, e.total_tokens, e.provider_cost_usd, cost))
         return await self._write(list(totals.items()), rows)
 
     def _only(self, rows: "Sequence[UsageEvent]", tenant_id: str) -> None:
@@ -405,8 +444,11 @@ class Meter:
         if any(e.tenant_id != tenant_id for e in rows):
             raise LedgerRefused("other_company", "tenant_id")
 
-    def _price(self, rows: "Sequence[UsageEvent]") -> None:
+    def _price(self, rows: "Sequence[UsageEvent]", *, named: bool = True) -> None:
         """Check every row, price every row, and only then touch any."""
+        if self._identified and named:
+            for e in rows:
+                check_usage_id(e.usage_id)
         if self._checked:
             for e in rows:
                 check_event(e)
@@ -421,7 +463,7 @@ class Meter:
             raise LedgerRefused("other_company", "tenant_id")
         if any(e.period != period for e in rows):
             raise LedgerRefused("other_period", "period")
-        self._price(rows)
+        self._price(rows, named=False)           # the turn names the ones that came without an id
         return rows
 
     async def _write(self, totals: "Sequence[tuple[tuple[str, str], _Total]]",
@@ -433,9 +475,11 @@ class Meter:
             rows = []
         done: "list[tuple[str, str]]" = []
         for (scope, period), t in totals:
-            await self._attempt("totals", done, rows, partial(
+            write = partial(self._store.add_once, scope, period, tuple(t.entries)) if (
+                self._identified) else partial(
                 self._store.add, scope, period, billable_tokens=int(t.tokens),
-                provider_cost_usd=float(t.usd), provider_cost_brl=float(t.brl)))
+                provider_cost_usd=float(t.usd), provider_cost_brl=float(t.brl))
+            await self._attempt("totals", done, rows, write)
             done.append((scope, period))
         if rows and fine is not None:
             await self._attempt("rows", done, rows, partial(fine.record_many, rows))
@@ -457,11 +501,12 @@ class Meter:
             if self._raw_store_errors:
                 raise
             error_class = type(exc).__name__
+            repeatable = self._identified and not isinstance(exc, LedgerRefused)
         logger.warning("event=ledger_write_failed failed=%s totals_written=%d rows_missing=%d "
                        "error=%s", what, len(done), len(rows), error_class)
         # Out of the handler, so the store's exception is not chained to this one.
         raise LedgerWriteError(failed=what, totals_written=tuple(done), rows=lost,
-                               error_class=error_class)
+                               error_class=error_class, repeatable=repeatable)
 
     # ── labels: they never cost a row ─────────────────────────────────────────────────────
     def _facts(self, ctx: Any) -> TurnFacts:
@@ -639,12 +684,15 @@ RecordUsage = Callable[..., Any]
 
 
 async def record_outbound(record: "Optional[RecordUsage]", *, tenant_id: str, stage: str,
-                          text: str, identity_id: str = "") -> bool:
+                          text: str, identity_id: str = "", usage_id: str = "") -> bool:
     """Count ONE message that left without a turn (a reminder, an alert). Zero cost, still a row.
 
     Counting is not gating. This runs AFTER the message is gone, so it never blocks and never
     raises; and it is handed a bound method and not a meter, so a path that must keep a promise
     has no way to ask whether there is credit for it.
+
+    ``usage_id`` names this one sending, for a caller that may report it again. Left out, every call is
+    a message of its own.
 
     Returns whether a row was WRITTEN. ``False`` means it went out and was not counted."""
     if record is None:
@@ -656,7 +704,7 @@ async def record_outbound(record: "Optional[RecordUsage]", *, tenant_id: str, st
             tenant_id=tenant_id, period=current_period(now=now), stage=stage, model="",
             modality=MESSAGE_MODALITY, tokens_in=0, tokens_out=0, total_tokens=0,
             provider_cost_usd=0.0, identity_id=identity_id or "", chars=len(text or ""),
-            created_at=now.timestamp())], tenant_id=tenant_id)
+            created_at=now.timestamp(), usage_id=usage_id or uuid.uuid4().hex)], tenant_id=tenant_id)
     except Exception as exc:                           # noqa: BLE001 — the message already left
         logger.warning("event=outbound_usage_record_failed stage=%s error=%s",
                        stage if isinstance(stage, str) and _LABEL.match(stage) else "-",
