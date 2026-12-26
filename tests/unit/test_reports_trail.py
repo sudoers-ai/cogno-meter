@@ -2,10 +2,12 @@
 
 import hashlib
 import json
+import re
 from dataclasses import FrozenInstanceError, fields
 from types import SimpleNamespace
 
 import pytest
+from growth import assert_linear
 from reports_world import BAKERY, FLORIST, HOUR, NOW
 
 from cogno_meter.reports import (REFUSED, UNREAD, ClosedView, OpenView, TrailReports, matches_action,
@@ -351,9 +353,42 @@ def test_a_masked_text_masks_the_same_again():
     assert "one" not in redact_secrets(text) and "two" not in redact_secrets(text)
 
 
+def filled(start, piece):
+    """``n`` characters of ``piece``, again and again, after ``start``."""
+    return lambda n: start + (piece * (n // len(piece) + 1))[:n]
+
+
+HOSTILE = {
+    "a run of backslashes": filled('password="', "\\"), "escaped quotes": filled('password="', '\\"'),
+    "backslashes and single quotes": filled("password='", "\\\\'x"), "a value that never closes": filled('token="', "a"),
+    "one key after another": filled("", 'token="a" '), "keys with no value": filled("", "token "),
+    "a key and spaces": filled("token", " "), "a value of spaces": filled("token=", " "),
+    "keys that open and never close": filled("", "token='a\n"), "key blocks that never end": filled("", "-----BEGIN A-----"),
+    "key blocks that nearly end": filled("-----BEGIN A-----", "-----END A "), "bearers": filled("", "bearer "),
+    "a bearer and letters": filled("bearer ", "a"), "ordinary words": filled("", "a password was changed. ")}
+
+
+@pytest.mark.parametrize("text_of", HOSTILE.values(), ids=HOSTILE)
+def test_the_mask_costs_in_proportion_to_the_text(text_of):
+    assert_linear(redact_secrets, text_of)
+
+
+@pytest.mark.parametrize("pattern, text_of", [(r'"(?:\\.|[^"])*"', filled('"', "\\")), (r"a*b", filled("", "a"))],
+                         ids=["two readings of a backslash", "a start at every letter"])
+def test_a_cost_that_grows_faster_is_seen_on_a_short_text(pattern, text_of):
+    tried = []
+
+    def work(text):
+        tried.append(len(text))
+        re.search(pattern, text)
+
+    with pytest.raises(AssertionError, match="times the length cost"):
+        assert_linear(work, text_of)
+    assert max(tried) < 5_000
+
+
 def test_a_run_of_backslashes_has_one_reading():
-    """Read two ways, each backslash would double the work: this text would never finish."""
-    from cogno_meter.reports.redact import _KEY_AND_VALUE
     for n in (3, 40, 5_000):
         assert redact_secrets('password="' + "\\" * n) == 'password="***REDACTED***'
-    assert _KEY_AND_VALUE.search('password="a\\\\" b').group(0) == 'password="a\\\\"'
+    assert redact_secrets('password="a\\\\" b') == 'password="***REDACTED***" b'
+    assert redact_secrets('password="a\\\\\\" b') == 'password="***REDACTED***'
