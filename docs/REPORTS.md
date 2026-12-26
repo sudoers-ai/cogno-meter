@@ -67,7 +67,11 @@ An answer carries its **status**:
    begun is `REFUSED`.
 5. **A report about a person is about that person.** The summary and the breakdown by stage of somebody who
    sees everybody are the company's: with a person named they are `REFUSED`, and never the company's total.
-   `dimension="user"`, or a `granularity`, answers for one person.
+   `dimension="user"`, or a `granularity`, answers for one person. The same goes for a room and for a window:
+   without a `granularity` a `group` is `REFUSED`, and the company's reports answer for a `period` or for dates
+   that run up to today and refuse the ones that end before. One's own summary and breakdown by stage add up a
+   whole history, and refuse them all. A `group` of spaces is a group nobody has, and never the company. No
+   report takes a persona or a channel to narrow by.
 6. **The lines add up.** A report of many lines is cut at 31, and says how many more there are and what
    they cost (`more`). The parts of a line are cut and said the same way (`series_more`). When the lines
    cannot make the total (a turn was written in the middle of the read, or the store lost a line) the cut is

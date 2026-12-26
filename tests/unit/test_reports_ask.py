@@ -144,6 +144,25 @@ async def test_by_stage_of_one_person_is_refused_and_never_the_companys(reports,
     assert "**ego**: 100" in (await ask(reports, dimension="stage", role="clerk", person="Rosa Prado")).text
 
 
+async def test_a_report_that_is_not_a_cut_is_asked_for_the_group_and_the_days(reports):
+    async def text(said="", **question):
+        return (await ask(reports, said, **question)).text
+
+    for dimension in ("stage", "profile"):
+        for group in ("Morning ovens", "nothing", " "):
+            assert (await text(dimension=dimension, group=group)).startswith(
+                "Not available: that report cannot be narrowed to one group.")
+        assert "today: 2031-05-14 (UTC)" in await text(dimension=dimension, period="Today", period_days=9)
+        assert "today: 2031-05-14 (UTC)" in await text("e hoje?", dimension=dimension, period="this_month")
+        assert "2031-05-13 → 2031-05-14" in await text(dimension=dimension, date_from="2031-05-13",
+                                                       date_to="2031-05-14")
+        for gone in ({"period": "ontem"}, {"date_from": "2031-05-13"}):
+            assert (await text(dimension=dimension, **gone)).startswith(
+                "Not available: that report cannot be narrowed to those days.")
+    assert await text(group=" ") == "Not available: no registered group has that name."
+    assert "**Total**: 580" in await text(group=None)
+
+
 async def test_a_profile_of_the_person_who_was_named(reports):
     for named in ({"user_id": "ivo"}, {"person": "Ivo Lemos"}):
         answer = await ask(reports, dimension="profile", **named)

@@ -86,6 +86,8 @@
     check the caller hands in: only a clear answer of it opens anything.
   - A report asked for about a person is about that person, or is refused. `None` is the company as a whole; a
     blank `user_id` or `person` is refused.
+  - So is one asked for about a group or about some days: a report that cannot be narrowed to them says so, and
+    never answers with the whole company's.
   - A read that failed has the status `UNREAD` and no figures, never a zero. So has a cut whose lines cannot
     make its total, after a second reading: a turn may be written in the middle of the first.
   - What is left out is said: the lines past the limit (`more`) and the parts of a line past it

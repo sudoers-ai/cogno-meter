@@ -1,5 +1,6 @@
 """What a company spent, told to whoever may know it. Two companies share the ledger in every test."""
 
+import inspect
 import json
 import logging
 from dataclasses import FrozenInstanceError, fields, replace
@@ -15,7 +16,7 @@ from cogno_meter.ledger import (SPEND_GRANULARITIES, InMemoryUsageEventStore, Le
                                 SpendBreakdown, SpendGroup, StageRules)
 from cogno_meter.reports import (MEASURED, REFUSED, UNREAD, CostReports, CostWindow, Found, LineNames,
                                  Reach, ReportAnswer, ReportLabels, rolling_24h_label)
-from cogno_meter.reports.costs import _Scope, _Unusable
+from cogno_meter.reports.costs import _Scope, _Stretch, _Unusable
 from cogno_meter.reports.cuts import adds_up, point_of
 from cogno_meter.reports.figures import Spent
 
@@ -182,6 +183,97 @@ async def test_a_report_of_the_company_is_not_the_answer_about_a_person(reports,
     about = [await reports.report(**OWNER, **named, **asked)
              for asked in ({"dimension": "user"}, {"granularity": "day"})]
     assert "- Total Tokens: 400" in about[0].text and "**Total**: 400" in about[1].text
+
+
+# ── what a report is asked to be narrowed to ──────────────────────────────────────────────
+WHOLE_REPORTS = ("summary", "stage", "persona", "", "no such report", "user")
+
+
+@pytest.mark.parametrize("dimension", WHOLE_REPORTS)
+@pytest.mark.parametrize("group", ["Morning ovens", "ovens", "Winter garden", "nothing", " ", 0],
+                         ids=["name", "id", "another company's", "no such group", "blank", "zero"])
+async def test_a_report_asked_for_a_group_is_never_the_companys(reports, dimension, group):
+    for who in (OWNER, CLERK, {**OWNER, "user_id": "ivo"}):
+        answer = await reports.report(**who, dimension=dimension, group=group)
+        assert (answer.status, answer.data) == (REFUSED, None)
+        assert answer.text == ("Not available: that report cannot be narrowed to one group. For one group, ask "
+                               "for a granularity.")
+    for nothing in ("", None):
+        assert (await reports.report(**OWNER, dimension=dimension, group=nothing)).measured
+    cut = await reports.report(**OWNER, dimension=dimension, group="Morning ovens", granularity="day")
+    assert cut.data["total"]["tokens"] == 400
+
+
+@pytest.mark.parametrize("blank", [" ", "\n", 0], ids=["space", "line break", "zero"])
+async def test_a_blank_group_is_a_group_nobody_has(reports, blank):
+    answer = await reports.figures(**OWNER, group=blank, group_said="the Morning ovens")
+    assert (answer.status, answer.text) == (REFUSED, "Not available: no registered group has that name.")
+
+
+OTHER_DAYS = ("Not available: that report cannot be narrowed to those days. For those days, ask for a "
+              "granularity.")
+
+
+@pytest.mark.parametrize("asked, label, tokens, spenders", [
+    ({"period": "today"}, "today: 2031-05-14 (UTC)", 150, 1),
+    ({"period": "last_2_days"}, "last 2 days: 2031-05-13 → 2031-05-14 (UTC)", 180, 2),
+    ({"period": "this_month", "period_days": 1}, "this month: 2031-05-01 → 2031-05-14 (UTC)", 580, 3)],
+    ids=["today", "two days", "this month"])
+async def test_a_report_of_the_company_is_of_the_period_asked_for(reports, asked, label, tokens, spenders):
+    summary = (await reports.report(**OWNER, **asked)).text.splitlines()
+    assert summary[0].endswith(f"(Tenant: bakery-one, {label}):")
+    assert summary[2] == f"- **Billable Tokens ({label})**: {tokens}"
+    stages = (await reports.report(**OWNER, **asked, dimension="stage")).text.splitlines()
+    assert stages[0].endswith(f"(Tenant: bakery-one, {label}):")
+    assert sum(int(line.split(": ")[1].split()[0]) for line in stages[1:]) == tokens
+    top = (await reports.report(**OWNER, **asked, dimension="user")).text.splitlines()
+    assert top[0].endswith(f"({label}):") and len(top) == 1 + spenders
+
+
+@pytest.mark.parametrize("dimension", ["summary", "stage", "user"])
+async def test_a_period_that_is_over_is_not_the_last_seven_days(reports, dimension):
+    answer = await reports.report(**OWNER, dimension=dimension, period="yesterday")
+    assert (answer.status, answer.text) == (REFUSED, OTHER_DAYS)
+    unknown = await reports.report(**OWNER, dimension=dimension, period="last year")
+    assert unknown.status == REFUSED and unknown.text.startswith("Unknown period 'last year'.")
+    assert (await reports.report(**OWNER, dimension=dimension, period=" ")).measured
+
+
+@pytest.mark.parametrize("dimension", ["summary", "stage", "user"])
+async def test_dates_are_the_window_or_a_refusal(reports, dimension):
+    async def of(first, last=""):
+        return await reports.report(**OWNER, dimension=dimension, date_from=first, date_to=last)
+
+    for first, last in (("2031-05-13", "2031-05-14"), ("2031-05-13", "2031-06-30")):
+        answer = await of(first, last)
+        assert "2031-05-13 → 2031-05-14 (UTC)" in answer.text and "400" not in answer.text
+    assert "last 7 days)" in (await of(" ", " ")).text.splitlines()[0]
+    for first, last, text in (("2031-05-12", "2031-05-13", OTHER_DAYS), ("2031-05-13", "", OTHER_DAYS),
+                              ("2031-05-14", "2031-05-13", "Not available: a date range needs two"),
+                              ("", "2031-05-14", "Not available: a date range needs two"),
+                              ("2031-05-15", "", "Not available: those days have not come yet")):
+        answer = await of(first, last)
+        assert answer.status == REFUSED and answer.text.startswith(text), (first, last)
+
+
+@pytest.mark.parametrize("dimension", ["summary", "stage"])
+@pytest.mark.parametrize("asked", [{"period": "today"}, {"period": "yesterday"}, {"date_from": "2031-05-14"}],
+                         ids=["period", "one that is over", "dates"])
+async def test_ones_whole_history_is_not_the_answer_about_some_days(reports, dimension, asked):
+    answer = await reports.report(**CLERK, dimension=dimension, **asked)
+    assert (answer.status, answer.text) == (REFUSED, OTHER_DAYS)
+    cut = await reports.report(**CLERK, **asked, granularity="day")
+    assert cut.data["whose"] == "your own usage"
+
+
+def test_every_argument_of_a_report_is_accounted_for(reports):
+    """One that is new here narrows a report with no ``granularity`` or is refused by it. Nothing narrows by a
+    persona or by a channel, so neither can be asked for and left out."""
+    assert set(inspect.signature(reports.report).parameters) == {
+        "tenant_id", "role", "caller_id", "dimension", "granularity",                      # who asks, and for what
+        "user_id", "person", "group", "group_said",                                        # whose rows
+        "period_days", "period", "date_from", "date_to",                                   # which days
+        "limit", "by"}                                                                     # the shape of a cut
 
 
 async def test_ones_own_summary_and_stages_may_name_oneself(reports):
@@ -1096,7 +1188,8 @@ def test_the_check_the_rules_and_the_zone_have_no_default():
         reports_over(None, numbers="roman")
 
 
-@pytest.mark.parametrize("kind", [ReportAnswer, Found, CostWindow, ReportLabels, Spent, _Scope], ids=lambda kind: kind.__name__)
+@pytest.mark.parametrize("kind", [ReportAnswer, Found, CostWindow, ReportLabels, Spent, _Scope, _Stretch],
+                         ids=lambda kind: kind.__name__)
 def test_what_was_checked_cannot_be_changed_afterwards(kind):
     first = fields(kind)[0].name
     with pytest.raises(FrozenInstanceError):

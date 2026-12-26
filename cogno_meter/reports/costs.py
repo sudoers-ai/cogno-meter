@@ -74,12 +74,19 @@ _BLANK_PERSON = ("Not available: the person asked about is blank. Give a name or
 # The summary and the breakdown by stage of somebody who sees everybody: no person narrows them.
 _COMPANY_ONLY = ("Not available: that report is the whole company's. For one person, ask for the dimension "
                  "'user', or for a granularity.")
+# The reports that are not a cut read no room, and the ledger's reads they are made of have no end.
+_NOT_OF_A_GROUP = ("Not available: that report cannot be narrowed to one group. For one group, ask for a "
+                   "granularity.")
+_NOT_OF_THOSE_DAYS = ("Not available: that report cannot be narrowed to those days. For those days, ask for a "
+                      "granularity.")
 _NO_LEDGER = "Fine-grained token ledger (UsageEventStore) is not configured."
 _NO_ROOMS = "Not available: groups are not readable here."
 _ROOMS_UNREAD = "Not available: the registered groups could not be read."
 _PEOPLE_UNREAD = "Not available: the people of this company could not be read, so nobody was looked up."
 _SEARCH_FAILED = "Not available: the name could not be looked up."
 _FROM_FIRST_TURN = "the acquisition vs service split is measured from this contact's first turn"
+_NO_RANGE = ("Not available: a date range needs two YYYY-MM-DD dates with date_from no later than "
+             f"date_to and no more than {MAX_WINDOW_DAYS} days apart (date_to empty means the same day).")
 _NOT_COME_YET = "Not available: those days have not come yet, so nothing was measured in them."
 _NO_WINDOW_FOR_ONE = ("the ledger has no per-identity query that takes a window,"
                       " so a narrowed figure here would be a guess")
@@ -151,6 +158,14 @@ class _Scope:
     def __post_init__(self) -> None:
         if not self.everyone and not self.identity_id:
             raise _Unusable                                # one's own figures, of nobody: everybody's
+
+
+@dataclass(frozen=True)
+class _Stretch:
+    """From ``since`` up to now, and the name a header gives it."""
+
+    label: str
+    since: float
 
 
 def rolling_24h_label(maintenance: "Sequence[str] | frozenset[str]") -> str:
@@ -232,7 +247,12 @@ class CostReports:
         (``stage``), one person's profile or the largest spenders (``user``), or the summary.
 
         A report asked for about a person is about that person, or is refused: to who sees everybody the
-        summary and the breakdown by stage are the company's, and a person named in them is a refusal."""
+        summary and the breakdown by stage are the company's, and a person named in them is a refusal.
+
+        So is a ``group`` in any report without a ``granularity``: none of them reads one room. ``period``,
+        ``date_from`` and ``date_to`` are the window of the company's reports when it runs up to now, and a
+        refusal when it ends before. They are a refusal too in one's own summary and breakdown by stage,
+        which add up a whole history. ``by`` and ``limit`` are the shape of a cut, and change nothing here."""
         if granularity and str(granularity).strip():
             return await self.figures(
                 tenant_id=tenant_id, role=role, caller_id=caller_id, granularity=granularity,
@@ -243,13 +263,20 @@ class CostReports:
             if isinstance(scope, ReportAnswer):
                 return scope
             asked = str(dimension).lower()
-            if asked in _BY_PERSON:
-                return await self._by_person(scope, period_days)
+            if _is_asked_for(group):
+                return refused(_NOT_OF_A_GROUP)
+            if asked in _BY_PERSON and scope.identity_id is not None:
+                return await self._profile(scope.tenant_id, scope.identity_id, period_days)
             if scope.everyone and scope.identity_id is not None:
                 return refused(_COMPANY_ONLY)
+            stretch = self._up_to_now(scope, period, period_days, date_from, date_to)
+            if isinstance(stretch, ReportAnswer):
+                return stretch
+            if asked in _BY_PERSON:
+                return await self._largest_spenders(scope, stretch)
             if asked in _BY_STAGE:
-                return await self._by_stage(scope, period_days)
-            return await self._summary(scope, period_days)
+                return await self._by_stage(scope, period_days, stretch)
+            return await self._summary(scope, period_days, stretch)
         except _NoLedger:
             return unread(_NO_LEDGER)
         except Exception as exc:                           # noqa: BLE001 — logged by its class
@@ -285,17 +312,17 @@ class CostReports:
             wanted = text_of(group)
             prefix: Optional[str] = None
             room_names: "Optional[dict[str, str]]" = None
-            if wanted or cut in GROUP_GRANULARITIES:
+            if _is_asked_for(group) or cut in GROUP_GRANULARITIES:
                 if self._rooms is None:
                     return refused(_NO_ROOMS)
                 rooms = await self._registered_rooms(scope.tenant_id, self._rooms)
-                if wanted:
+                if _is_asked_for(group):                   # a blank name is one nobody has
                     resolved = self._prefix_of_room(scope.tenant_id, wanted, group_said, rooms)
                     if isinstance(resolved, ReportAnswer):
                         return resolved
                     prefix = resolved
                 room_names = rooms if rooms is None else {i: str(r.name or "") for i, r in rooms.items()}
-            window = self._window(period, period_days, date_from, date_to)
+            window = self._window(period, period_days, date_from, date_to, self._clock())
             if isinstance(window, ReportAnswer):
                 return window
             cap = whole(limit) or 0
@@ -421,22 +448,34 @@ class CostReports:
                        + (f" Registered groups: {registered}." if self._list_rooms else ""))
 
     # ── the window, cut ───────────────────────────────────────────────────────────────────
-    def _window(self, period: str, period_days: Any, date_from: str,
-                date_to: str) -> "Union[CostWindow, ReportAnswer]":
+    def _window(self, period: str, period_days: Any, date_from: str, date_to: str,
+                now: float) -> "Union[CostWindow, ReportAnswer]":
         tz_name = self._tz_name if isinstance(self._tz_name, str) else self._tz_name()
-        now, zone_of = self._clock(), self._rules.zone_of
+        zone_of = self._rules.zone_of
         if text_of(date_from):
             if is_yet_to_come(date_from, now=now, tz_name=tz_name, zone_of=zone_of):
                 return refused(_NOT_COME_YET)
             return resolve_explicit_window(
-                date_from, date_to, now=now, tz_name=tz_name, zone_of=zone_of) or refused(
-                "Not available: a date range needs two YYYY-MM-DD dates with date_from no later than "
-                f"date_to and no more than {MAX_WINDOW_DAYS} days apart (date_to empty means the same "
-                "day).")
+                date_from, date_to, now=now, tz_name=tz_name, zone_of=zone_of) or refused(_NO_RANGE)
         return resolve_cost_window(period, now=now, tz_name=tz_name, period_days=period_days,
                                    zone_of=zone_of) or refused(
             f"Unknown period '{echo(period)}'. Use one of: {', '.join(COST_WINDOWS)} — or period_days "
             "for the last N days (default: last 7 days).")
+
+    def _up_to_now(self, scope: _Scope, period: str, period_days: Any, date_from: str,
+                   date_to: str) -> "Union[_Stretch, ReportAnswer]":
+        """The window of a report whose reads have a start and no end: they go up to now."""
+        now = self._clock()
+        if not any(text_of(given) for given in (period, date_from, date_to)):
+            return _Stretch(period_label(period_days), period_cutoff(period_days, now=now))
+        if text_of(date_to) and not text_of(date_from):
+            return refused(_NO_RANGE)
+        window = self._window(period, period_days, date_from, date_to, now)
+        if isinstance(window, ReportAnswer):
+            return window
+        if not scope.everyone or window.until < now:
+            return refused(_NOT_OF_THOSE_DAYS)
+        return _Stretch(window.label, window.since)
 
     async def _read(self, ledger: SpendReads, scope: _Scope, cut: str, split: str, window: CostWindow,
                     cap: int, prefix: Optional[str],
@@ -533,7 +572,7 @@ class CostReports:
             figure = "unavailable — the ledger read failed (not a zero)"
         return f"- **{rolling_24h_label(self._rules.stages.maintenance)}**: {figure}"
 
-    async def _summary(self, scope: _Scope, period_days: Any) -> ReportAnswer:
+    async def _summary(self, scope: _Scope, period_days: Any, stretch: _Stretch) -> ReportAnswer:
         """The headline: the company's over the window, or the caller's own over their whole history."""
         ledger, n = self._store(), self._numbers
         if not scope.everyone:
@@ -545,9 +584,8 @@ class CostReports:
                 await self._last_24h(scope.tenant_id, scope.identity_id),
                 f"- **Total Billable Tokens**: {count(tokens, n)}",
                 f"- **Total Provider Cost**: {money(cost, n)}"]))
-        window = period_label(period_days)
-        stages = await ledger.by_stage(scope.tenant_id,
-                                       since=period_cutoff(period_days, now=self._clock()))
+        window = stretch.label
+        stages = await ledger.by_stage(scope.tenant_id, since=stretch.since)
         rows = [_figures(stage, "total_tokens", "provider_cost_brl") for stage in stages]
         return measured("\n".join([
             f"📊 AI Token Cost & Consumption Summary (Tenant: {scope.tenant_id}, {window}):",
@@ -555,7 +593,7 @@ class CostReports:
             f"- **Billable Tokens ({window})**: {count(sum(row[0] for row in rows), n)}",
             f"- **Provider Cost ({window})**: {money(sum(row[1] for row in rows), n)}"]))
 
-    async def _by_stage(self, scope: _Scope, period_days: Any) -> ReportAnswer:
+    async def _by_stage(self, scope: _Scope, period_days: Any, stretch: _Stretch) -> ReportAnswer:
         """By stage: the company's over the window, or the caller's own over their whole history. The
         ledger's windowed read by stage takes no person, so a window for one would be everybody's."""
         ledger, n = self._store(), self._numbers
@@ -569,9 +607,8 @@ class CostReports:
                 tokens, cost = _figures(part, "tokens", "cost_brl")
                 lines.append(f"- **{one_line(part.stage)}**: {count(tokens, n)} tokens | {money(cost, n)}")
             return measured("\n".join(lines))
-        window = period_label(period_days)
-        stages = await ledger.by_stage(scope.tenant_id,
-                                       since=period_cutoff(period_days, now=self._clock()))
+        window = stretch.label
+        stages = await ledger.by_stage(scope.tenant_id, since=stretch.since)
         if not stages:
             return measured(f"No token consumption recorded by stage/persona for tenant "
                             f"'{scope.tenant_id}' in the {window}.")
@@ -582,14 +619,9 @@ class CostReports:
                          f"tokens across {calls} calls | {money(cost, n)}")
         return measured("\n".join(lines))
 
-    async def _by_person(self, scope: _Scope, period_days: Any) -> ReportAnswer:
-        """One person's profile over their whole history; with nobody named, the largest spenders."""
-        ledger, n = self._store(), self._numbers
-        if scope.identity_id is not None:
-            return await self._profile(scope.tenant_id, scope.identity_id, period_days)
-        window = period_label(period_days)
-        top = await ledger.top_identities(
-            scope.tenant_id, since=period_cutoff(period_days, now=self._clock()), limit=TOP_SPENDERS)
+    async def _largest_spenders(self, scope: _Scope, stretch: _Stretch) -> ReportAnswer:
+        ledger, n, window = self._store(), self._numbers, stretch.label
+        top = await ledger.top_identities(scope.tenant_id, since=stretch.since, limit=TOP_SPENDERS)
         if not top:
             return measured(f"No per-user token consumption recorded for tenant "
                             f"'{scope.tenant_id}' in the {window}.")
@@ -605,6 +637,7 @@ class CostReports:
         return str(identity_id) if self._raw_ids else person_name(people, identity_id, self._labels)
 
     async def _profile(self, tenant_id: str, identity_id: str, period_days: Any) -> ReportAnswer:
+        """One person over their whole history."""
         n = self._numbers
         onboarded_at, dated = None, True
         if self._onboarded_at_of is not None:
@@ -627,6 +660,11 @@ class CostReports:
             f"Out: {count(tokens_out, n)})",
             f"- Total Cost: {money(cost, n)}", f"- Acquisition Cost: {split[0]}",
             f"- Maintenance Cost: {split[1]}", f"- Acquisition Status: {split[2]}"]))
+
+
+def _is_asked_for(group: Any) -> bool:
+    """Whether a room was asked for. A name of spaces was, and is not the whole company."""
+    return group is not None and group != ""
 
 
 def _not_a_cut(cut: str, split: str) -> Optional[ReportAnswer]:

@@ -11,7 +11,7 @@ room other people read. :func:`answer_cost_question` settles them, in this order
 4. else a day by day breakdown.
 
 The window follows the same rule: the message, then ``period``, then ``period_days``, then the last seven
-days. ``evidence`` says which of them decided, so a trace tells a model's choice from a correction of it.
+days. A group and a window go to every report, and one that cannot be narrowed to them refuses. ``evidence`` says which of them decided, so a trace tells a model's choice from a correction of it.
 """
 
 from __future__ import annotations
@@ -142,12 +142,20 @@ async def answer_cost_question(reports: CostReports, question: CostQuestion, *,
         return ToolAnswer(OK, f"Not available: format '{echo(output)}'. Use one of: "
                               f"{', '.join(OUTPUT_FORMATS)}.", (*evidence, "format_unavailable"))
     days = whole(q.period_days) or 0
+    period, period_from = window_from_text(words) or "", "contact_words"
+    if not period and text_of(q.period):
+        period, period_from = as_window(text_of(q.period).lower()), "executor"
+    elif not period:
+        period_from = "executor_days" if days > 0 else "default"
+    group = text_of(q.group) or q.group or ""              # one of spaces was asked for, and is refused
+    date_from, date_to = text_of(q.date_from), text_of(q.date_to)
     by_stage, profile = dimension in STAGE_DIMENSIONS, dimension in PROFILE_DIMENSIONS
     if heard is None and (by_stage or profile
                           or (dimension in PERSON_DIMENSIONS and user_id and not asked)):
         answer = await reports.report(
             tenant_id=tenant_id, role=role, caller_id=caller_id, user_id=user_id,
-            person=person, dimension="stage" if by_stage else "user",
+            person=person, dimension="stage" if by_stage else "user", period=period, group=group,
+            date_from=date_from, date_to=date_to,
             period_days=max(1, min(days or 7, _MAX_REPORT_DAYS)))
         return ToolAnswer(OK, answer.text, (*evidence, f"dim={dimension}"))
 
@@ -158,13 +166,7 @@ async def answer_cost_question(reports: CostReports, question: CostQuestion, *,
         cut, cut_from = asked, "executor"
     elif dimension in CUT_OF_DIMENSION:
         cut, cut_from = CUT_OF_DIMENSION[dimension], "executor_dimension"
-    period, period_from = window_from_text(words) or "", "contact_words"
-    if not period and text_of(q.period):
-        period, period_from = as_window(text_of(q.period).lower()), "executor"
-    elif not period:
-        period_from = "executor_days" if days > 0 else "default"
-    by, group = text_of(q.by).lower(), text_of(q.group)
-    date_from, date_to = text_of(q.date_from), text_of(q.date_to)
+    by = text_of(q.by).lower()
     raw = policy.raw_evidence
     evidence += [f"granularity={_known(cut, SPEND_GRANULARITIES, raw)}", f"granularity_from={cut_from}",
                  f"period={_known(period, COST_WINDOWS, raw) if period else 'days'}",
