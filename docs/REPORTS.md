@@ -6,6 +6,7 @@ answers in text and in figures. It writes no query and holds no connection.
 | Module | What it owns |
 | --- | --- |
 | `costs` | `CostReports`: a window cut by day, conversation, person, room, model or persona; the summary, the breakdown by stage, one person's profile. |
+| `ask` | `answer_cost_question`: the arguments of a language model's cost tool, turned into one report. |
 | `words` | Which cut and which window a message names, in Portuguese, Spanish and English. |
 | `windows` | The stretch a figure was added up over, and the name its header gives it. |
 | `access` | Whose figures a role may see. |
@@ -74,3 +75,23 @@ Without `search_name` only an equal name finds a person, and without `search_roo
 finds a room. Each is `search(query, [(id, label), ...], said="")` and answers an object with an `outcome`
 (`"sure"` with `chosen.id`, `"ask"` with `options`, or `"none"`). An answer that names nobody on the list is
 a failed search, not a "nobody by that name".
+
+## A question a model asked
+
+```python
+answer = await answer_cost_question(
+    reports, CostQuestion(granularity="day", person="Rosa"),
+    tenant_id=session.tenant_id, role=session.role, caller_id=session.user_id,
+    in_shared_room=session.is_group, said=message_text)
+```
+
+The person's words win over the model's argument when they name exactly one cut or one window, and
+`evidence` says which decided. `in_shared_room` is required: unless it is the literal `False`, a question
+about what one person spent is answered with `PER_PERSON_COST_PRIVATE`. `is_person_cost_cut` is that rule
+alone, for whoever stops the call before it is made.
+
+| `AskPolicy` | Default | What the other value gives up |
+| --- | --- | --- |
+| `own_totals_in_rooms` | `False` | `True`: in a room, somebody who sees only their own figures reads them aloud. |
+| `raw_evidence` | `False` | `True`: the evidence repeats the arguments as a model wrote them, names included. |
+| `elsewhere` | `""` | A sentence for a dimension the ledger does not have: where your business keeps it. |

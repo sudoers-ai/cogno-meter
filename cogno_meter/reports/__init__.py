@@ -3,6 +3,7 @@ cogno_meter.reports — what was spent, told to whoever may know it.
 
 * :mod:`~cogno_meter.reports.costs`: :class:`CostReports`, the cost of a company and of each person in it,
   by day, conversation, person, room, model or persona, as text and as figures.
+* :mod:`~cogno_meter.reports.ask`: one call of a language model's cost tool, turned into one report.
 * :mod:`~cogno_meter.reports.words`: which cut and which window a message names.
 * :mod:`~cogno_meter.reports.windows`: the stretch a figure was added up over, and its name.
 * :mod:`~cogno_meter.reports.access`: whose figures a role may see.
@@ -15,6 +16,16 @@ No database is touched here: the stores and the directories are handed in. See `
 
 from cogno_meter.reports.access import Reach, ReachOf, reach_of_roles, read_reach
 from cogno_meter.reports.answers import MEASURED, REFUSED, UNREAD, ReportAnswer
+from cogno_meter.reports.ask import (
+    ERROR,
+    OK,
+    OUTPUT_FORMATS,
+    PER_PERSON_COST_PRIVATE,
+    AskPolicy,
+    CostQuestion,
+    ToolAnswer,
+    answer_cost_question,
+)
 from cogno_meter.reports.costs import (
     COST_READ_FAILED,
     CostReports,
@@ -81,8 +92,10 @@ __all__ = [
     # who may see it
     "Reach", "ReachOf", "reach_of_roles", "read_reach", "SearchName", "Found", "NameSearchFailed",
     "find_by_name",
+    # one call of a tool
+    "answer_cost_question", "CostQuestion", "ToolAnswer", "AskPolicy", "OK", "ERROR", "OUTPUT_FORMATS",
+    "PER_PERSON_COST_PRIVATE", "is_person_cost_cut",
     # words
-    "is_person_cost_cut",
     "GRANULARITY_LEXICON", "WINDOW_LEXICON", "DISTRIBUTION_FRAMES", "DISTRIBUTION_NOUNS",
     "CUT_OF_DIMENSION", "folded_words", "cuts_after_a_frame", "granularity_from_text",
     "window_from_text", "as_cut", "as_window",
