@@ -50,3 +50,21 @@ an address or a credential:
 
 `PaymentProviderError` follows the same rule in what it **raises**: the SDK's class and code, with
 nothing chained to it.
+
+## The ledger (`cogno_meter.ledger`)
+
+Every event of the ledger is a WARNING: something was recovered from, or is about to be raised. No line
+names a company, a person or an amount, and an exception appears by its class only. The one exception to
+the first half is `identity`, which carries what the caller's own `digest` returned, or `-`.
+
+| Event | Fields | Meaning |
+| --- | --- | --- |
+| `ledger_write_failed` | `failed`, `totals_written`, `rows_missing`, `error` | a store refused a write; `LedgerWriteError` follows with the same facts, and the rows |
+| `ledger_write_interrupted` | `failed`, `totals_written`, `rows_missing` | the task was cancelled in the middle of a write; the cancellation goes on |
+| `ledger_labels_unread` | `error` | a hook that labels a row (persona, skills, whose key) failed; the row is written without that label |
+| `ledger_rate_unavailable` | `error` | the exchange rate could not be read; the row carries none |
+| `ledger_rate_refused` | `reason` | the source answered something that is not a rate; the row carries none |
+| `ledger_provider_cost_unread` | `store` | the totals store does not keep the provider cost; the bill shows zero for it |
+| `overage_claim_unsupported` | `store` | the totals store has no claim to take, or answered something other than `True` or `False`; the overage is not claimed |
+| `outbound_usage_record_failed` | `stage`, `error` | a message left and its row was not written |
+| `entry_date_unreadable` | `identity` | a stored date could not be read and counts as absent |

@@ -425,6 +425,16 @@ async def test_a_catalog_without_the_default_still_serves_who_does_not_need_it()
 
 
 @pytest.mark.asyncio
+async def test_an_allowance_nobody_stated_is_still_not_stated_after_an_event():
+    bare = replace(ROW, monthly_token_limit=Subscription("acme", "gold").monthly_token_limit)
+    outcome, row = await apply(said(EVENT_SUBSCRIPTION_UPDATED, 5, plan_id="platinum"), bare)
+    assert outcome is UNKNOWN and row.monthly_token_limit is None            # and not 0, "no limit"
+    assert (await apply(said(EVENT_SUBSCRIPTION_DELETED, 5), bare))[1].monthly_token_limit is None
+    _, row = await apply(said(EVENT_SUBSCRIPTION_UPDATED, 5, plan_id="gold"), bare)
+    assert row.monthly_token_limit == 1_000                                  # the catalog's, once read
+
+
+@pytest.mark.asyncio
 async def test_the_unsafe_option_records_an_unknown_plan_with_no_limits():
     outcome, row = await apply(
         BillingEvent(EVENT_CHECKOUT_COMPLETED, tenant_id="acme", plan_id="platinum"),

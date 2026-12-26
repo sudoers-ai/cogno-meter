@@ -1,8 +1,8 @@
 # Host Integration Guide
 
 How to wire `cogno-meter` into a real application. The library ships the
-**pricing + overage math**, the **subscription rules**, the **daily exchange rate** and a
-**payment-provider gateway**; the host owns the **values and the persistence**. This is the human-facing companion to `examples/host_min.py`.
+**pricing + overage math**, the **subscription rules**, the **daily exchange rate**, a
+**payment-provider gateway** and the **ledger** of what was used; the host owns the **values and the persistence**. This is the human-facing companion to `examples/host_min.py`.
 
 > TL;DR — feed `meter(...)` a period's `UsageRecord`s (tokens from cogno-synapse,
 > chars from cogno-vox), a `Plan`, and a `PriceBook`. It returns a `Bill`: what to
@@ -21,11 +21,12 @@ How to wire `cogno-meter` into a real application. The library ships the
 | `DailyFxRates`: the USD→BRL rate of a UTC day | **meter** |
 | `StripeBillingGateway`: checkout, portal, webhook signature, invoice item | **meter** |
 | The provider's keys and price ids; the webhook endpoint; who may act for which tenant | **host** |
-| Durable stores: the token ledger, the subscription rows, the daily rates; billing period boundaries | **host** |
+| `cogno_meter.ledger`: usage rows, period totals, who is charged for a call, the reports | **meter** |
+| Durable stores: the ledger's tables, the subscription rows, the daily rates; billing period boundaries | **host** |
 | Per-tenant model overrides, BYOK key storage, when a period is billed | **host** |
 
-The metering is pure (no I/O) and consumes plain `UsageRecord`s — it never imports
-`cogno-synapse` or `cogno-vox`.
+`meter(...)` is pure (no I/O) and consumes plain `UsageRecord`s — it never imports
+`cogno-synapse` or `cogno-vox`. The ledger writes through the stores you give it.
 
 ---
 
@@ -111,17 +112,17 @@ client can see external-LLM spend.
 
 ## 5. Accumulation across a period
 
-`meter` is stateless: you decide what "the period" is. Two common shapes:
+`meter` is stateless: you decide what "the period" is. `cogno_meter.ledger` (section 10) keeps the usage for
+you, over your tables. To keep it yourself, there are two common shapes:
 
-1. **Recompute** — persist each turn's `UsageRecord`s (your token ledger) and call
+1. **Recompute** — persist each turn's `UsageRecord`s and call
    `meter(all_records_this_month, ...)` for the current bill.
 2. **Running totals** — keep the period's `total_billable_tokens` and
    `provider_cost_usd` accumulators (use `total_billable_tokens(...)` /
    `total_provider_cost_usd(...)` per turn) and call `compute_bill(...)` at billing
    time.
 
-Either way the persistence (the token ledger) and the period boundaries are the
-host's — `cogno-meter` only does the arithmetic.
+Either way the tables and the period boundaries are the host's.
 
 ---
 
@@ -316,6 +317,11 @@ limit", so none is ever made up: when the plan is unknown, the customer has no t
 `default_plan_id` is not in the catalog either, `apply_billing_event` raises `ValueError` and writes
 nothing. Put the default plan there.
 
+**An allowance nobody stated is not zero.** `Subscription.monthly_token_limit` is `None` until somebody
+states it. `0` says that this customer has no monthly quota; `None` says nothing, so take the plan's
+allowance in its place. `evaluate_budget` raises `ValueError` for it, and does not take it for "no limit".
+Your column has to keep the two apart: let it hold NULL, and give it no default of `0`.
+
 **The unsafe option.** `zero_limits_for_unknown_plan=True` writes an unknown plan with limits of `0`,
 which `evaluate_budget` reads as unlimited usage. Pass it only if you never read limits from the row.
 Nothing turns off the question to the provider.
@@ -453,3 +459,70 @@ missing: a customer is cut, served for nothing or charged twice, and nobody hear
    days later and one that never does, a change of plan with an invoice still open, a refund, a dispute. The
    library reacts to neither of the last two. The plan stays until the subscription is ended, so decide who
    ends it.
+
+---
+
+## 10. The ledger: keeping what was used
+
+`cogno_meter.ledger.Meter` writes each call twice: a TOTAL for each company and period (the allowance and the
+bill) and a FINE row (the reports and the daily ceiling). Give it:
+
+| Argument | What it decides |
+| --- | --- |
+| `store`, `events` | a `UsageStore` and a `UsageEventStore`; `events=None` keeps no fine rows |
+| `rules=LedgerRules(...)` | `unstamped_rate` (required), which stages are upkeep, system or conversation (`StageRules`), what a room's session looks like (`RoomRules`), which modalities are free by decision |
+| `book`, `embedding_model`, `fallback_rate`, `fx` | the prices, the model an embedding is charged as, the rate of a total with no fine row to stamp, and the source of the day's rate |
+| `platform_stages`, `platform_tenant` | the stages the platform pays for, and the company they are filed under |
+| `facts_of`, `skill_of` | the labels of a turn (`TurnFacts`: persona, tools, whose key); a hook that fails costs a label, never a row |
+| `extra_events` | producers of the rows a tool spent; they are priced with the turn and can only charge its company |
+| `plan_for`, `hard_limit` | whether `allow()` stops at the allowance. An allowance of `0` is no monthly quota; with no plan, or an allowance that is absent, negative or not a finite number, it is closed |
+
+**No transaction spans the two ledgers.** The totals go first. When a store fails, `LedgerWriteError.failed`
+says `"totals"` or `"rows"`, `totals_written` lists the periods that had already advanced, and `rows` carries
+the fine rows that were not kept. When `repeatable` is true, make the same call again, with the same ids.
+
+**Usage has an id.** `record_turn(usage_id=...)` names one EXECUTION of a turn, and a row recorded outside one
+carries `UsageEvent.usage_id`. What a ledger already holds is not counted again, so a retry after a lost
+answer and a message delivered twice cost nothing. Do not use the message's id where a message can be executed
+twice: the second run spends too, and is refused under the first one's id. `unidentified_writes=True` takes
+usage with no id, and counts it as often as it is reported.
+
+**A durable store** implements the two protocols. Take the rules from the library rather than writing them
+again: `maintenance_exclusion_sql`, `like_prefix_pattern`, `spend_order_key`, `brl`.
+
+* `claim_overage_billing` is one conditional write in the database, and answers a boolean. Only the literal
+  `True` is a claim won, and it is what keeps a period from being charged twice.
+* `add_once` records the ids and moves the total in one transaction. `record_many` skips a
+  `(tenant_id, usage_id)` it already holds. Both refuse an id that comes back with another amount.
+
+**A component that spends outside a turn** receives a `UsageRecorder` (`require_recorder(meter,
+component="...")`) and never a bare store. `record_outbound(meter.record_events, tenant_id=..., stage=...,
+text=...)` counts a message that left without a turn: it stores the length of the text and never the text,
+and it does not raise.
+
+**A row that was lost.** A fine row the store did not take cost money and is in no sum. Read as zero, it
+lets a company spend without end, so the daily ceiling asks the METER (`daily_spend_brl`, `daily_tokens`)
+and not the store:
+
+* for `unknown_for_s` after the loss the answer is `None`, and `None` has to refuse the turn. It is five
+  minutes unless you say otherwise, and a day at most;
+* after that, what the row cost is added to what the store answers, until the row is written or a day old.
+  The company is served again, up to its ceiling and no further.
+
+**With more than one process, that is not enough.** Only the process that lost the row knows of it. Any
+other reads the store, where the row is zero. While the fine ledger takes nothing, EACH process serves a
+company up to its ceiling, and a process that lives for one turn never refuses at all. The library cannot
+tell them: neither store has a place to write it. This is yours to close. Put `LedgerWriteError.rows` where
+every process looks, in something that does not fail together with the ledger, and have the ceiling ask both:
+
+```python
+async def spend_of_the_day(meter, lost, tenant_id, identity_id=None):
+    if await lost.holds(tenant_id):             # yours: the rows nobody has written yet
+        return None
+    return await meter.daily_spend_brl(tenant_id=tenant_id, identity_id=identity_id)
+```
+
+Then write the rows with `record_events(rows, tenant_id=...)`, one call for each company and with the ids
+they came back with: what the totals already hold is not added again. (Those of `platform_tenant` go through
+`record_unbilled_events`, because no total counts them.) A process that lost a row and did not write it
+itself goes on adding it until the day is over, which is too much and never too little.

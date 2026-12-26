@@ -7,10 +7,12 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from cogno_meter import (
+    BudgetInputs,
     InMemorySubscriptionStore,
     Subscription,
     SubscriptionStore,
     effective_status,
+    evaluate_budget,
     live_plan_id,
     subscription_active,
     subscription_expired,
@@ -100,6 +102,23 @@ def test_a_row_must_say_its_plan_and_starts_inactive():
         Subscription("acme")  # type: ignore[call-arg]
     row = Subscription("acme", "starter")
     assert row.status == "inactive" and row.name == "" and row.price_brl == 0.0
+
+
+def gate(row, used=260_000_000):
+    """The monthly quota of a turn, asked of the allowance on the row and of nothing else."""
+    return evaluate_budget(BudgetInputs(subscription_status=row.status, overage_price=row.overage_price,
+                                        monthly_token_limit=row.monthly_token_limit,
+                                        monthly_tokens_used=used))
+
+
+def test_a_row_that_states_no_allowance_is_not_an_unlimited_one():
+    """260 million tokens on a row that says only which plan it is. A 0 there would mean "no quota"."""
+    row = sub()
+    assert row.monthly_token_limit is None
+    with pytest.raises(ValueError, match="monthly_token_limit"):
+        gate(row)
+    assert not gate(sub(monthly_token_limit=0)).blocked                          # stated: no quota
+    assert gate(sub(monthly_token_limit=600_000)).blocked
 
 
 @pytest.mark.asyncio
