@@ -48,6 +48,25 @@
   - Currencies whose smallest unit is not one hundredth are refused (`MINOR_UNIT_DIGITS`).
   - `accept_unpaid_checkout=True` and `trust_event_status=False` undo the checks and are marked UNSAFE.
 
+- **The ledger** (`cogno_meter.ledger`): the book of what was used. A `Meter` turns the calls of a turn,
+  and usage spent outside one, into priced rows, and writes them for the ONE company it is given.
+  - A row of another company refuses the whole call, and so does an amount that is NaN, infinite, negative,
+    a boolean or absurdly large: nothing is written.
+  - Usage has a `usage_id` and is counted once, however often it is reported.
+  - A store that fails raises `LedgerWriteError`: which of the two ledgers had already advanced, whether the
+    call can be made again, and the rows that were not written.
+  - A lost row is never read as zero by the process that lost it. The daily ceiling asked through the `Meter`
+    answers `None` for five minutes (`unknown_for_s`), and then adds what the row cost. Another process does
+    not know of it: the guide says how to share the rows.
+  - `Meter.allow` reads an allowance of `0` as "no monthly quota", like `evaluate_budget`. One that is absent,
+    negative or not a finite number is closed.
+  - The readers cut the rows by day, person, model, persona, room and skill, and give the total of the whole
+    window beside the lines they show. In-memory stores are included; a durable one implements `UsageStore`
+    and `UsageEventStore`.
+  - What decides an amount has no default: the price book, the model an embedding is charged as, and the
+    rates of a row and of a total that carry none.
+- **`LOGGING.md`** lists the events of the ledger, and a test compares the list with the code.
+
 ### Changed
 
 - **`Subscription.monthly_token_limit` defaults to `None`, and no longer to `0`.** `0` is read as "no

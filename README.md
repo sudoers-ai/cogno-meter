@@ -4,6 +4,7 @@
 
 `cogno-meter` turns raw usage (LLM/embedding **tokens** + STT/TTS **characters**) into a bill. It used to own that arithmetic alone; it now also owns what a bill needs around it:
 
+- the **ledger** of what was used — one priced row for each call, one total for each company and period;
 - the customer's **subscription** — its shape, its store port, whether it is live, and what a payment provider's event does to it;
 - the **exchange rate** of the day the usage happened;
 - the **gateway** to the payment provider.
@@ -139,6 +140,51 @@ infinite) is refused, and an estimate is still called one however many times it 
 required — the library does not guess an exchange rate — and `enabled=False` pins it, with no lookups
 at all.
 
+## The ledger
+
+`cogno_meter.ledger` keeps what was used, and the arithmetic above reads it: one priced row for each call,
+and one total for each company and period.
+
+```python
+import asyncio
+from types import SimpleNamespace as Call
+
+from cogno_meter import Plan, PriceBook
+from cogno_meter.ledger import InMemoryUsageEventStore, InMemoryUsageStore, LedgerRules, Meter
+
+
+async def main():
+    rules = LedgerRules(unstamped_rate=5.0)          # converts a row that carries no rate of its own
+    rows = InMemoryUsageEventStore(rules)
+    meter = Meter(InMemoryUsageStore(), events=rows, rules=rules, book=PriceBook.default(),
+                  embedding_model="local:embedding", fallback_rate=5.0)
+    turn = Call(stage_metrics=[Call(stage="answer", model="openai:gpt-4.1-mini", tokens_in=1_000_000,
+                                    tokens_out=500_000, embedding_tokens=0)])
+    for _delivery in range(2):                       # the same usage, reported twice, is counted once
+        await meter.record_turn("bakery-one", turn, usage_id="run-1", identity_id="rosa")
+
+    bill = await meter.bill("bakery-one", Plan("small", 1_000_000, overage_price=0.05, base_price=20.0))
+    print(bill.total_tokens, bill.overage_tokens, round(bill.total, 3))        # 1500000 500000 20.025
+    for used in await meter.usage_by_stage("bakery-one"):
+        print(used.stage, used.total_tokens, round(used.provider_cost_brl, 2))  # answer 1500000 6.0
+
+
+asyncio.run(main())
+```
+
+- **One company for each write.** `record_events(rows, tenant_id=...)` refuses them all when one belongs to
+  somebody else.
+- **An amount is an amount.** NaN, infinity, a negative, a boolean or an absurd number raises
+  `LedgerRefused`, and nothing is written.
+- **Usage is counted once.** Every row has a `usage_id`, and an id already held is not added again.
+- **A write that failed says so.** `LedgerWriteError` carries which totals had already advanced and the rows
+  that were not written. A daily ceiling that asks the meter gets `None` for the next five minutes, then what
+  those rows cost, and never zero. Another process does not know of them: see the guide.
+- **Nothing is free by accident.** A modality nobody priced is refused; list the free ones by name.
+
+What to give it, and what it asks of a durable store, is in
+[`docs/HOST_INTEGRATION.md`](docs/HOST_INTEGRATION.md).
+
 ## Boundary
 
 | Concern | Owner |
@@ -150,7 +196,8 @@ at all.
 | Talking to the payment provider: checkout, portal, webhook signature, invoice item | **cogno-meter** |
 | The provider's keys, price ids, and which plan each one is | **host** |
 | The fixed fallback rate, stamping the rate on each row | **host** |
-| Durable stores (the token ledger, the subscription rows, the daily rates), when a period is billed | **host** |
+| Usage rows, period totals, who is charged for a call, the reports | **cogno-meter** (`ledger`) |
+| Durable stores (the ledger's tables, the subscription rows, the daily rates), when a period is billed | **host** |
 | The webhook endpoint, who may open a checkout for whom | **host** |
 | Per-tenant model overrides, BYOK key storage | **host** |
 

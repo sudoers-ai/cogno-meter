@@ -6,7 +6,7 @@ rate, and writes to both shapes of it: the TOTALS (allowance and bill) and the F
 and the daily ceiling). A component that spends holds the meter, never a store: a store writes one
 half, and the other half is the invoice.
 
-Three things it promises about money:
+What it promises about money:
 
 * usage is written for the company that was PASSED, and a row that names another one is refused
   before anything is written;

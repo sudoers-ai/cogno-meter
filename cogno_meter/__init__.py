@@ -13,6 +13,9 @@ Around that arithmetic sit the three things a bill needs to be true: the custome
 `billing_events`), the **exchange rate** of the day the usage happened (`fx`), and a
 **payment-provider gateway** (`stripe_gateway`, imported by path).
 
+What was used is kept by the **ledger** (`cogno_meter.ledger`, imported by path): one priced
+row for each call, one total for each company and period, over stores the host provides.
+
 Zero dependencies in the base install. The arithmetic and the subscription rules do no
 I/O; the two modules that reach the network (`fx`, `stripe_gateway`) import their client
 lazily, behind an extra. The host owns every value — plans, prices, keys, price ids, the

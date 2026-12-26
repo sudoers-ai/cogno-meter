@@ -1,5 +1,5 @@
-"""The code that ``docs/HOST_INTEGRATION.md`` asks a host to write, taken from the guide and run. (The sweep
-after an outage is run by the lives of ``test_billing_simulation.py``.)"""
+"""The code that ``docs/HOST_INTEGRATION.md`` asks a host to write, taken from the guide and run, and the
+README's programs. (The sweep after an outage is run by the lives of ``test_billing_simulation.py``.)"""
 
 from __future__ import annotations
 
@@ -138,3 +138,16 @@ async def test_a_lost_row_is_known_to_every_process_where_the_guide_says_to_keep
     lost.rows.clear()
     assert await ask(other, lost, "acme") == 2.5
     assert await totals.total("acme", "2031-05") == 2_500_000
+
+
+README = (Path(__file__).parents[2] / "README.md").read_text(encoding="utf-8")
+
+
+def test_a_program_of_the_readme_prints_what_the_readme_says(capsys):
+    programs = [found for found in re.findall(r"^```python\n(.*?)^```", README, re.S | re.M)
+                if "asyncio.run(" in found]
+    assert programs
+    for program in programs:
+        exec(program, {})                                           # noqa: S102 — our own README
+        said = re.findall(r"^ +print\(.*\)  +# (.+)$", program, re.M)
+        assert said and capsys.readouterr().out.splitlines() == said
