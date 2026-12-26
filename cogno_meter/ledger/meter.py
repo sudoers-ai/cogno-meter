@@ -15,8 +15,9 @@ Three things it promises about money:
   :attr:`~cogno_meter.ledger.events.UsageEvent.usage_id`, and neither ledger takes one twice;
 * a write that failed raises (:class:`~cogno_meter.ledger.errors.LedgerWriteError`), says which of
   the two ledgers already holds the usage, and hands back the rows that were not written;
-* a daily ceiling that asks the METER never takes such a row for zero: for a day the answer is
-  ``None``, which is "not measured", until the row is written.
+* a daily ceiling that asks the METER never takes such a row for zero: for ``unknown_for_s`` the
+  answer is ``None``, which is "not measured", and for the rest of the day what the row cost is added.
+  Only the process that lost the row knows of it.
 """
 
 from __future__ import annotations
@@ -162,11 +163,13 @@ class _Total:
 
 
 class _Unwritten:
-    """The fine rows of the last day that a store did not take, by this process's own account."""
+    """The fine rows of the last day that a store did not take, by this process's own account, and when
+    each was lost."""
 
-    def __init__(self, clock: "Callable[[], float]") -> None:
+    def __init__(self, clock: "Callable[[], float]", unknown_for_s: float) -> None:
         self._clock = clock
-        self._rows: "dict[tuple, list[UsageEvent]]" = {}
+        self._unknown_for_s = unknown_for_s
+        self._rows: "dict[tuple, list[tuple[float, UsageEvent]]]" = {}
 
     @staticmethod
     def _usage(row: UsageEvent) -> tuple:
@@ -184,7 +187,7 @@ class _Unwritten:
             same = self._rows.setdefault(self._usage(e), [])
             if e.usage_id:                       # the same row, lost once more
                 same.clear()
-            same.append(e)
+            same.append((now, e))
         return kept
 
     def written(self, rows: "Sequence[UsageEvent]") -> None:
@@ -196,13 +199,23 @@ class _Unwritten:
                 if not same:
                     del self._rows[usage]
 
-    def any(self, counts: "Callable[[UsageEvent], bool]") -> bool:
-        self._forget(self._clock() - DAY_S)
-        return any(counts(e) for same in self._rows.values() for e in same)
+    def cost(self, counts: "Callable[[UsageEvent], bool]",
+             amount: "Callable[[UsageEvent], float]") -> "Optional[float]":
+        """What the missing rows add up to. ``None`` is not known: one of them was lost less than
+        ``unknown_for_s`` ago, or has no amount."""
+        now = self._clock()
+        self._forget(now - DAY_S)
+        missing = [(at, e) for same in self._rows.values() for at, e in same if counts(e)]
+        if any(now - at < self._unknown_for_s for at, _ in missing):
+            return None
+        try:
+            return sum(amount(e) for _, e in missing)
+        except LedgerRefused:                    # taken by an unchecked ledger, and no number
+            return None
 
     def _forget(self, before: float) -> None:
         if self._rows:
-            held = {usage: [e for e in same if e.created_at >= before]
+            held = {usage: [(at, e) for at, e in same if e.created_at >= before]
                     for usage, same in self._rows.items()}
             self._rows = {usage: same for usage, same in held.items() if same}
 
@@ -221,6 +234,9 @@ class Meter:
 
     A daily ceiling reads :meth:`daily_spend_brl` and :meth:`daily_tokens` HERE and not in the store,
     which cannot know of a row it did not take. ``clock`` (epoch seconds) says what a day is.
+    ``unknown_for_s`` is how long after a row was lost the day is answered ``None``, and the company
+    refused: five minutes for the store to come back and the row to be written. After that the row is
+    counted from memory. ``0`` counts it at once; a day (``86_400``) refuses for the whole of it.
 
     ``unidentified_writes=True`` takes usage that has no ``usage_id``, and adds to the totals through
     :meth:`UsageStore.add`, which keeps no ids. Unsafe: usage reported twice, by a retry after a lost
@@ -252,8 +268,10 @@ class Meter:
         raw_store_errors: bool = False,
         unidentified_writes: bool = False,
         clock: "Callable[[], float]" = time.time,
+        unknown_for_s: float = 300.0,
     ) -> None:
         check_positive(fallback_rate, "fallback_rate", most=MAX_RATE)
+        check_number(unknown_for_s, "unknown_for_s", most=DAY_S)
         for value, name in ((hard_limit, "hard_limit"), (raw_store_errors, "raw_store_errors"),
                             (no_allowance_is_unlimited, "no_allowance_is_unlimited"),
                             (unidentified_writes, "unidentified_writes")):
@@ -285,7 +303,7 @@ class Meter:
         self._raw_store_errors = raw_store_errors
         self._identified = not unidentified_writes
         self._checked = rules.unchecked is not True
-        self._unwritten = _Unwritten(clock)
+        self._unwritten = _Unwritten(clock, unknown_for_s)
 
     # ── the allowance ─────────────────────────────────────────────────────────────────────
     async def allow(self, scope: str) -> bool:
@@ -595,13 +613,18 @@ class Meter:
 
     async def daily_spend_brl(self, *, tenant_id: str,
                               identity_id: Optional[str] = None) -> "Optional[float]":
-        """What the last day cost (:meth:`UsageEventStore.daily_spend_brl`), or ``None`` when that is
-        not known: there is no fine ledger, or a row that would count was not written.
+        """What the last day cost (:meth:`UsageEventStore.daily_spend_brl`), with the rows this process
+        could not write; or ``None`` when that is not known: there is no fine ledger, or a row that
+        would count was lost less than ``unknown_for_s`` ago.
 
         ``None`` is not zero, and a ceiling has to refuse on it: with a store that takes no rows, zero
         is what an endless spend reads as. Writing the row again (:attr:`LedgerWriteError.rows`) makes
-        the day known, and so does its end. A row is only known to be missing by the process that
-        failed to write it, and until it stops."""
+        the day known at once. A row the store had taken after all, with its answer lost, is counted
+        twice until then: too high, and never too low.
+
+        A row is only known to be missing by the process that failed to write it, and until it stops.
+        Another one reads the store, where that row is zero: with several processes the ceiling is each
+        one's own, unless they share the rows that were lost (``docs/HOST_INTEGRATION.md``)."""
         return await self._of_the_day("daily_spend_brl", "provider_cost_usd", tenant_id, identity_id)
 
     async def daily_tokens(self, *, tenant_id: str,
@@ -616,11 +639,22 @@ class Meter:
         def counts(e: UsageEvent) -> bool:
             return (e.tenant_id == tenant_id and identity_id in (None, e.identity_id)
                     and getattr(e, column) > 0 and e.stage not in self._rules.stages.maintenance)
-        if self._events is None or self._unwritten.any(counts):
+
+        def amount(e: UsageEvent) -> float:
+            return e.total_tokens if column == "total_tokens" else brl(e, self._rules)
+        before = None if self._events is None else self._unwritten.cost(counts, amount)
+        if before is None:
             return None
         found = await getattr(self._events, read)(tenant_id=tenant_id, identity_id=identity_id)
-        # Asked again: a write may have failed while the store was being read.
-        return None if self._unwritten.any(counts) else found
+        # Asked again: while the store was being read a write may have failed, or a missing row may
+        # have been written too late to be in the answer.
+        after = self._unwritten.cost(counts, amount)
+        if after is None:
+            return None
+        missing = max(before, after)
+        if not missing or isinstance(found, bool) or not isinstance(found, (int, float, Decimal)):
+            return found                         # what is no number stays none, for the ceiling to refuse
+        return (float(found) if isinstance(found, Decimal) else found) + missing
 
     async def origin_tokens(self, tenant_id: str, *, period: Optional[str] = None,
                             since: Optional[float] = None) -> "Optional[dict[Optional[str], int]]":

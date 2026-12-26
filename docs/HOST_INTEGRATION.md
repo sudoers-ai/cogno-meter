@@ -458,3 +458,34 @@ missing: a customer is cut, served for nothing or charged twice, and nobody hear
    days later and one that never does, a change of plan with an invoice still open, a refund, a dispute. The
    library reacts to neither of the last two. The plan stays until the subscription is ended, so decide who
    ends it.
+
+---
+
+## 10. The ledger: keeping what was used
+
+**A row that was lost.** A fine row the store did not take cost money and is in no sum. Read as zero, it
+lets a company spend without end, so the daily ceiling asks the METER (`daily_spend_brl`, `daily_tokens`)
+and not the store:
+
+* for `unknown_for_s` after the loss the answer is `None`, and `None` has to refuse the turn. It is five
+  minutes unless you say otherwise, and a day at most;
+* after that, what the row cost is added to what the store answers, until the row is written or a day old.
+  The company is served again, up to its ceiling and no further.
+
+**With more than one process, that is not enough.** Only the process that lost the row knows of it. Any
+other reads the store, where the row is zero. While the fine ledger takes nothing, EACH process serves a
+company up to its ceiling, and a process that lives for one turn never refuses at all. The library cannot
+tell them: neither store has a place to write it. This is yours to close. Put `LedgerWriteError.rows` where
+every process looks, in something that does not fail together with the ledger, and have the ceiling ask both:
+
+```python
+async def spend_of_the_day(meter, lost, tenant_id, identity_id=None):
+    if await lost.holds(tenant_id):             # yours: the rows nobody has written yet
+        return None
+    return await meter.daily_spend_brl(tenant_id=tenant_id, identity_id=identity_id)
+```
+
+Then write the rows with `record_events(rows, tenant_id=...)`, one call for each company and with the ids
+they came back with: what the totals already hold is not added again. (Those of `platform_tenant` go through
+`record_unbilled_events`, because no total counts them.) A process that lost a row and did not write it
+itself goes on adding it until the day is over, which is too much and never too little.

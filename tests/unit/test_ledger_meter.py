@@ -135,6 +135,8 @@ def test_what_decides_an_amount_has_no_default(missing):
     ({"embedding_model": " "}, "model_missing"), ({"embedding_model": None}, "model_missing"),
     ({"hard_limit": True}, "no_plan"), ({"hard_limit": "yes"}, "not_a_switch"),
     ({"no_allowance_is_unlimited": 1}, "not_a_switch"), ({"raw_store_errors": None}, "not_a_switch"),
+    ({"unknown_for_s": -1.0}, "negative"), ({"unknown_for_s": 86_401.0}, "too_large"),
+    ({"unknown_for_s": math.nan}, "not_finite"), ({"unknown_for_s": None}, "not_a_number"),
     ({"platform_stages": {"shadow"}}, "company_missing"),
     ({"platform_stages": "shadow", "platform_tenant": "platform"}, "not_a_collection"),
 ], ids=lambda v: v if isinstance(v, str) else "-".join(v))
@@ -798,9 +800,78 @@ async def test_a_ceiling_never_reads_a_row_that_was_not_written_as_zero(raw):
     assert await down.meter.daily_spend_brl(tenant_id=THEM) == 0.0         # nobody else is stopped
 
 
+async def through_the_day(meter, now, *, ceiling):
+    """A turn of 2.50 is asked for every minute of a day: what was spent, and for how many of those
+    minutes nobody was served."""
+    spent, refused_ = 0.0, 0
+    for _ in range(24 * 60):
+        served_ = await served(meter, ceiling=ceiling, turns=1)
+        spent, refused_, now[0] = spent + served_, refused_ + (not served_), now[0] + 60.0
+    return spent, refused_
+
+
+async def test_one_lost_row_does_not_stop_a_company_for_a_day():
+    """The ledger drops one row and works again: 1,439 minutes without service, for 2.50."""
+    now = [NOW]
+    books = Books(events=Fine(RULES), fx=Rate(5.0), clock=lambda: now[0])
+    books.fine._clock = lambda: now[0]
+    assert await served(books.meter, ceiling=1_000.0, turns=1) == 2.5
+    books.fine.__class__ = InMemoryUsageEventStore
+    assert await books.meter.daily_spend_brl(tenant_id=US) is None
+    now[0] += 299.0
+    assert await books.meter.daily_spend_brl(tenant_id=US) is None
+    now[0] += 1.0
+    assert await books.meter.daily_spend_brl(tenant_id=US) == 2.5          # the store alone says 0
+    assert await books.meter.daily_tokens(tenant_id=US, identity_id="rosa") == 500_000
+    assert await books.meter.daily_spend_brl(tenant_id=US, identity_id="hugo") == 0.0
+    assert await served(books.meter, ceiling=10.0) == 7.5                  # what is left of the ceiling
+
+
+async def test_a_ledger_that_takes_no_row_all_day_does_not_move_the_ceiling():
+    now = [NOW]
+    down = Books(events=Fine(RULES), fx=Rate(5.0), clock=lambda: now[0])
+    assert await through_the_day(down.meter, now, ceiling=10.0) == (10.0, 24 * 60 - 4)
+    assert await down.fine.daily_spend_brl(tenant_id=US) == 0.0
+    now = [NOW]
+    careful = Books(events=Fine(RULES), fx=Rate(5.0), clock=lambda: now[0], unknown_for_s=86_400.0)
+    assert (await through_the_day(careful.meter, now, ceiling=10.0))[0] == 2.5
+
+
+async def test_a_row_written_after_all_is_counted_high_and_never_low():
+    now = [NOW]
+    books = Books(clock=lambda: now[0], unknown_for_s=0.0)
+    loses_the_answer(books.fine, "record_many")
+    with pytest.raises(LedgerWriteError):
+        await books.meter.record_turn(US, turn(), usage_id="run-1")
+    assert await books.meter.daily_spend_brl(tenant_id=US) == 8.0
+    await books.meter.record_turn(US, turn(), usage_id="run-1")
+    assert await books.meter.daily_spend_brl(tenant_id=US) == 4.0
+
+
+@pytest.mark.parametrize("answer, day", [(Decimal("1.5"), 5.5), (1, 5.0), (None, None), (True, True),
+                                         ("7", "7")], ids=["decimal", "whole", "none", "bool", "text"])
+async def test_a_store_that_answers_no_number_is_not_repaired(answer, day):
+    class Odd(Fine):
+        async def daily_spend_brl(self, **who):
+            return answer
+    meter = Books(events=Odd(RULES), clock=lambda: NOW, unknown_for_s=0.0).meter
+    assert await meter.daily_spend_brl(tenant_id=US) is answer
+    with pytest.raises(LedgerWriteError):
+        await meter.record_turn(US, turn())
+    assert await meter.daily_spend_brl(tenant_id=US) == day
+
+
+async def test_taken_as_given_a_lost_row_with_no_amount_leaves_the_day_unknown():
+    books = Books(rules=AS_GIVEN, events=Fine(AS_GIVEN), clock=lambda: NOW, unknown_for_s=0.0)
+    with pytest.raises(LedgerWriteError):
+        await books.meter.record_unbilled_events([row(fx_usd_brl=math.nan)], tenant_id=US)
+    assert await books.meter.daily_spend_brl(tenant_id=US) is None
+    assert await books.meter.daily_tokens(tenant_id=US) == 1_000_000
+
+
 async def test_a_day_is_known_again_when_the_row_is_written_or_the_day_is_over():
     now = [NOW]
-    books = Books(events=Fine(RULES), clock=lambda: now[0])
+    books = Books(events=Fine(RULES), clock=lambda: now[0], unknown_for_s=86_400.0)
 
     async def lose(*rows, **more):
         with pytest.raises(LedgerWriteError) as caught:
@@ -820,9 +891,9 @@ async def test_a_day_is_known_again_when_the_row_is_written_or_the_day_is_over()
     assert await books.meter.daily_spend_brl(tenant_id=US) == 8.0
     books.fine.__class__ = Fine
     await lose(row())
-    now[0] += 86_400.0
-    assert await known() == [False] * 2                                    # the window is inclusive
-    now[0] += 0.5
+    now[0] += 86_399.0
+    assert await known() == [False] * 2
+    now[0] += 1.5
     assert await known() == [True] * 2
 
 
@@ -862,6 +933,20 @@ async def test_a_write_that_fails_while_the_day_is_read_is_not_missed():
             return found
     meter = Books(events=Slow(RULES)).meter
     assert await meter.daily_spend_brl(tenant_id=US) is None
+
+
+async def test_a_row_written_while_the_day_is_read_is_not_missed():
+    class Slow(InMemoryUsageEventStore):
+        async def daily_spend_brl(self, **who):
+            found = await super().daily_spend_brl(**who)
+            await meter.record_turn(US, turn(), usage_id="run-1")
+            return found
+    fine = Fine(RULES)
+    meter = Books(events=fine, unknown_for_s=0.0).meter
+    with pytest.raises(LedgerWriteError):
+        await meter.record_turn(US, turn(), usage_id="run-1")
+    fine.__class__ = Slow
+    assert await meter.daily_spend_brl(tenant_id=US) == 4.0
 
 
 async def test_the_day_of_a_meter_that_keeps_no_rows_is_not_known():
