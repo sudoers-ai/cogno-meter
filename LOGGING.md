@@ -65,6 +65,6 @@ the first half is `identity`, which carries what the caller's own `digest` retur
 | `ledger_rate_unavailable` | `error` | the exchange rate could not be read; the row carries none |
 | `ledger_rate_refused` | `reason` | the source answered something that is not a rate; the row carries none |
 | `ledger_provider_cost_unread` | `store` | the totals store does not keep the provider cost; the bill shows zero for it |
-| `overage_claim_unsupported` | `store` | the totals store cannot promise "once"; the overage is not claimed |
+| `overage_claim_unsupported` | `store` | the totals store has no claim to take, or answered something other than `True` or `False`; the overage is not claimed |
 | `outbound_usage_record_failed` | `stage`, `error` | a message left and its row was not written |
 | `entry_date_unreadable` | `identity` | a stored date could not be read and counts as absent |

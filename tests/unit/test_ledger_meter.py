@@ -730,6 +730,20 @@ async def test_the_bill_is_of_the_period_asked_for(caplog):
     assert not caplog.records
 
 
+@pytest.mark.parametrize("won, lost", [("UPDATE 1", "UPDATE 0"), (1, 0), ("t", "f"), (True, False)],
+                         ids=["command-tag", "row-count", "text", "literal"])
+async def test_four_workers_do_not_charge_one_period_four_times(won, lost, caplog):
+    """An overage of 32.00, and a store that says in its own words which of the four won."""
+    class Adapter(InMemoryUsageStore):
+        async def claim_overage_billing(self, scope, period):
+            return won if await super().claim_overage_billing(scope, period) else lost
+    totals = Adapter()
+    workers = [Books(totals=totals).meter for _ in range(4)]
+    charged = [32.0 for meter in workers if await meter.claim_overage(US, MONTH)]
+    assert sum(charged) == (32.0 if won is True else 0.0)
+    assert ("event=overage_claim_unsupported store=Adapter" in caplog.text) is (won is not True)
+
+
 async def test_a_period_is_claimed_through_the_store():
     books = Books()
     assert await books.meter.claim_overage(US, MONTH) is True

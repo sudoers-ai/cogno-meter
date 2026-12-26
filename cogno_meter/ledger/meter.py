@@ -507,14 +507,17 @@ class Meter:
 
     # ── the bill ──────────────────────────────────────────────────────────────────────────
     async def claim_overage(self, scope: str, period: str) -> bool:
-        """Take the right to charge ``period`` once (:meth:`UsageStore.claim_overage_billing`). A
-        store that cannot promise ONCE is answered ``False``: better unbilled than billed twice."""
+        """Take the right to charge ``period`` once (:meth:`UsageStore.claim_overage_billing`).
+
+        Only the literal ``True`` from the store is a claim won. Anything else is ``False``: a driver's
+        ``"UPDATE 0"`` is a true value in Python, and so is the ``"UPDATE 1"`` of the one that won. A
+        store that has no claim to take cannot promise ONCE either: better unbilled than billed twice."""
         self._named(scope, "scope", period)
         claim = getattr(self._store, "claim_overage_billing", None)
-        if claim is None:
+        won = None if claim is None else await claim(scope, period)
+        if not isinstance(won, bool):
             logger.warning("event=overage_claim_unsupported store=%s", type(self._store).__name__)
-            return False
-        return bool(await claim(scope, period))
+        return won is True
 
     async def release_overage(self, scope: str, period: str) -> None:
         """Give the claim back after a charge that failed."""
