@@ -40,11 +40,11 @@ async def test_the_trail():
     class Store:
         async def recent(self, tenant_id, *, limit, offset):
             return [SimpleNamespace(tenant_id=tenant_id, action="LOGIN", actor="rosa", target="", id=1,
-                                    detail='{"outcome": "ok", "name": "Rosa"}', created_at=NOW)]
+                                    detail='{"outcome": "ok", "name": "Rosa"}', created_at=NOW)][offset:]
 
     answer = await run(BLOCKS[2], audit_store=Store(), ClosedView=ClosedView,
                        TrailReports=lambda *a, **k: TrailReports(*a, **k, clock=lambda: NOW))
-    assert answer.text.splitlines()[1] == '- [LOGIN] Actor: contact - {"outcome": "ok"}'
+    assert answer.text.splitlines()[1:] == ['- [LOGIN] Actor: contact - {"outcome": "ok"}']
 
 
 def test_the_tables_name_every_option_that_loosens():

@@ -117,4 +117,5 @@ answer = await trail.read(tenant_id="bakery-one", role="owner", query="LOGIN", p
 `ClosedView` shows the action, the kind of each party (`contact`, `staff`, `panel_login`, `system`) and
 the listed fields of the detail; a query finds a row by its action alone. `OpenView` prints the ids, finds a
 row by a whole id too, and shows what its `detail_of` returns with the secrets masked: it is for a reader who
-may see every person of the company. A read walks at most ten pages, and says when it stopped there.
+may see every person of the company. A read walks at most ten pages, and when there were more it says how
+many rows it read. A store may cut a page short: only an empty page is the end of the trail.

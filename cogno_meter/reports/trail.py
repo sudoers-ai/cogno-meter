@@ -10,7 +10,8 @@ fields of the detail that were listed by name. :class:`OpenView` shows the ids a
 stored, for a reader who may see them.
 
 **What was not read is said.** The window is applied row by row, a walk that stops at its limit of pages
-says so, and so does a row with no readable time.
+says so, and so does a row with no readable time. Only an empty page is the end of a trail: a store may have
+a page of its own, shorter than the one it was asked for.
 """
 
 from __future__ import annotations
@@ -51,7 +52,8 @@ CONTACT, STAFF, PANEL_LOGIN, SYSTEM = "contact", "staff", "panel_login", "system
 class AuditTrail(Protocol):
     async def recent(self, tenant_id: str, *, limit: int, offset: int) -> "Sequence[Any]":
         """The rows of ONE company, newest first. Each has ``tenant_id``, ``action``, ``actor``,
-        ``target``, ``detail`` and ``created_at`` (epoch seconds), and an ``id`` above zero or none."""
+        ``target``, ``detail`` and ``created_at`` (epoch seconds), and an ``id`` above zero or none. A page
+        may be shorter than ``limit``; an empty one says that there is nothing from ``offset`` on."""
         ...
 
 
@@ -193,7 +195,7 @@ class _Mixed(Exception):
 @dataclass
 class _Walk:
     events: "list[Any]" = field(default_factory=list)
-    any_row: bool = False
+    read: int = 0
     capped: bool = True                  # stopped by the limit of pages: older rows were not read
     timeless: int = 0
 
@@ -237,9 +239,14 @@ class TrailReports:
                     most: int) -> _Walk:
         page, walk = most * 3, _Walk()
         seen: "set[tuple[Any, ...]]" = set()
-        for n in range(MAX_PAGES):
-            rows = await trail.recent(tenant_id, limit=page, offset=n * page)
-            walk.any_row = walk.any_row or bool(rows)
+        for n in range(MAX_PAGES + 1):
+            rows = await trail.recent(tenant_id, limit=page, offset=walk.read)
+            if len(rows) == 0:
+                walk.capped = False
+                return walk
+            if n == MAX_PAGES:                             # asked for only to know that there is more
+                return walk
+            walk.read += len(rows)
             for event in rows:
                 if event.tenant_id != tenant_id:
                     raise _Mixed
@@ -260,19 +267,16 @@ class TrailReports:
                     if len(walk.events) >= most:
                         walk.capped = False
                         return walk
-            if len(rows) < page:
-                walk.capped = False
-                return walk
         return walk
 
     def _written(self, walk: _Walk, tenant_id: str, query: str, hours: int, most: int,
                  staff_ids: "frozenset[str]") -> str:
-        if not walk.any_row:
+        if not walk.read:
             return f"No audit events recorded for tenant '{tenant_id}'."
         notes = ""
         if walk.capped:
-            notes += (f"\n(The search stopped after {MAX_PAGES * most * 3} rows; older rows of the last "
-                      f"{hours}h were not read.)")
+            notes += (f"\n(The search stopped after {walk.read} rows; older rows of the last {hours}h were "
+                      "not read.)")
         if walk.timeless:
             notes += f"\n({walk.timeless} rows have no readable time and were left out.)"
         if not walk.events:

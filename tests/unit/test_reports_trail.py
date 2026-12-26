@@ -108,7 +108,62 @@ async def test_a_walk_that_stops_early_says_what_it_did_not_read():
     text = (await trail_of(trail=trail).read(**ASK, query="REFUND", limit=1)).text
     assert text == ("No audit events matching 'REFUND' in the last 24h.\n(The search stopped after 30 rows; "
                     "older rows of the last 24h were not read.)")
-    assert trail.asked == [(BAKERY, 3, 3 * n) for n in range(MAX_PAGES)]
+    # one page more than it reads, only to know whether there is one
+    assert trail.asked == [(BAKERY, 3, 3 * n) for n in range(MAX_PAGES + 1)]
+
+
+class Cutting(Trail):
+    """A store with a page of its own, shorter than the one it is asked for."""
+
+    def __init__(self, *rows, most):
+        super().__init__(*rows)
+        self.most = most
+
+    async def recent(self, tenant_id, *, limit, offset):
+        return await super().recent(tenant_id, limit=min(limit, self.most), offset=offset)
+
+
+@pytest.mark.parametrize("most", [1, 4, 29])
+async def test_a_store_that_cuts_a_page_short_is_read_to_its_end(most):
+    rows = [row(0.01 * i, "PURGE" if i in (0, 5, 8) else "LOGIN", id=i + 1) for i in range(9)]
+    trail = Cutting(*rows, most=most)
+    text = (await trail_of(trail=trail).read(**ASK, query="PURGE")).text
+    assert text.count("[PURGE]") == 3 and "stopped" not in text
+    offsets = [offset for _, _, offset in trail.asked]
+    assert offsets == [*range(0, 9, most), 9]
+
+
+async def test_a_short_page_is_not_the_end_of_the_trail():
+    trail = Cutting(*[row(0.001 * i, id=i + 1) for i in range(100)], most=2)
+    text = (await trail_of(trail=trail).read(**ASK, query="REFUND")).text
+    assert text == ("No audit events matching 'REFUND' in the last 24h.\n(The search stopped after 20 rows; "
+                    "older rows of the last 24h were not read.)")
+
+
+@pytest.mark.parametrize("rows, stopped", [(29, False), (30, False), (31, True)])
+async def test_a_walk_says_it_stopped_only_when_there_was_more(rows, stopped):
+    trail = Trail(*[row(0.001 * i, id=i + 1) for i in range(rows)])
+    text = (await trail_of(trail=trail).read(**ASK, query="REFUND", limit=1)).text
+    assert ("stopped after 30 rows" in text) is stopped
+
+
+async def test_an_answer_that_is_no_page_is_not_the_end_of_the_trail():
+    class NoPage:
+        async def recent(self, tenant_id, *, limit, offset):
+            return None
+
+    assert (await trail_of(trail=NoPage()).read(**ASK)).status == UNREAD
+
+
+async def test_a_store_that_never_ends_is_left():
+    class Endless(Trail):
+        async def recent(self, tenant_id, *, limit, offset):
+            self.asked.append((tenant_id, limit, offset))
+            return [row(0.001, id=1)]
+
+    trail = Endless()
+    text = (await trail_of(trail=trail).read(**ASK, query="REFUND")).text
+    assert "stopped after 10 rows" in text and len(trail.asked) == MAX_PAGES + 1
 
 
 async def test_rows_with_no_number_are_told_apart_by_what_they_say():
