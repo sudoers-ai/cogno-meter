@@ -77,11 +77,31 @@ result = await biller.bill_all(tenant_ids)
 ```
 
 **A period is charged by its own terms.** `terms_of(tenant_id, period)` answers the `PeriodTerms` the
-period ran under. Write them down while it is open, `PeriodTerms.of(sub, plan, period=...)`, whenever
-the contract changes: the subscription row only holds today's. `None`, an error or the terms of another
-period raise `PeriodTermsUnavailable`: nothing is charged, the period stays chargeable, and the run
-lists the tenant under `terms_unavailable`. `charge_at_current_terms=True` charges every period by
-today's contract, so a tenant that moved to a smaller plan pays for usage its allowance covered.
+period ran under. The subscription row only holds today's, so you MUST write them down EVERY month, for
+every tenant that has a subscription, and again whenever a contract changes. The month of a contract that
+did not change needs its terms too: without them the closed month is listed, and never charged.
+
+```python
+from cogno_meter.guard import PeriodTerms
+
+
+async def write_terms(tenant_ids, period):          # on the first day of EVERY month, and on a change
+    for tenant_id in tenant_ids:
+        sub = await subscriptions.get(tenant_id)
+        if sub is not None:
+            plan = catalogue.get(sub.plan_id)
+            await terms.put(tenant_id, PeriodTerms.of(sub, plan, period=period))
+
+
+async def terms_of_period(tenant_id, period):       # what the biller asks
+    return await terms.get(tenant_id, period)
+```
+
+`period` is the open one: a month that closed without its terms cannot be written from today's contract.
+`None` for a tenant with a subscription, an error or the terms of another period raise
+`PeriodTermsUnavailable`: nothing is charged, the period stays chargeable, and the run lists the tenant
+under `terms_unavailable`. `charge_at_current_terms=True` charges every period by today's contract, so a
+tenant that moved to a smaller plan pays for usage its allowance covered.
 
 **At most one charge per `(tenant, period)`.** The claim is one conditional write in your store,
 taken before the provider is called, and it is given back only when nothing was created:
