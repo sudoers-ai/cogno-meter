@@ -30,6 +30,8 @@ from cogno_meter.reports.ask import (
 )
 from cogno_meter.reports.costs import (
     COST_READ_FAILED,
+    MAX_OFFERED_PEOPLE,
+    MAX_OWN_ROOMS,
     CostReports,
     PeopleDirectory,
     RoomDirectory,
@@ -54,7 +56,16 @@ from cogno_meter.reports.figures import (
     count,
     money,
 )
-from cogno_meter.reports.names import Found, NameSearchFailed, SearchName, find_by_name
+from cogno_meter.reports.names import (
+    ASK,
+    LEFT_OUT,
+    NONE,
+    SURE,
+    Found,
+    NameSearchFailed,
+    SearchName,
+    find_by_name,
+)
 from cogno_meter.reports.redact import redact_secrets
 from cogno_meter.reports.trail import (
     TRAIL_READ_FAILED,
@@ -102,8 +113,10 @@ __all__ = [
     "DEFAULT_GRANULARITY", "DEFAULT_MESSAGE_LINES", "MAX_COST_LINES", "MODEL_SPLIT_CUTS", "SERIES_BY",
     "UNIT_NAMES",
     # who may see it
-    "Reach", "ReachOf", "reach_of_roles", "read_reach", "SearchName", "Found", "NameSearchFailed",
-    "find_by_name",
+    "Reach", "ReachOf", "reach_of_roles", "read_reach", "MAX_OWN_ROOMS",
+    # a name somebody typed
+    "SearchName", "SURE", "ASK", "LEFT_OUT", "NONE", "Found", "NameSearchFailed", "find_by_name",
+    "MAX_OFFERED_PEOPLE",
     # one call of a tool
     "answer_cost_question", "CostQuestion", "ToolAnswer", "AskPolicy", "OK", "ERROR", "OUTPUT_FORMATS",
     "PER_PERSON_COST_PRIVATE", "is_person_cost_cut",

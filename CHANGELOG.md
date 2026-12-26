@@ -88,6 +88,11 @@
     blank `user_id` or `person` is refused.
   - So is one asked for about a group or about some days: a report that cannot be narrowed to them says so, and
     never answers with the whole company's.
+  - Who sees only their own figures does not learn which rooms the company has: a group is looked for among
+    the rooms they used in that window, and any other name gets one sentence, after the same reads.
+  - A group that the person asked to leave out is never the one that is read, by its name or by its id. The
+    search for a room answers `LEFT_OUT`.
+  - A name that is only near somebody's is answered with a question that names up to three people.
   - A read that failed has the status `UNREAD` and no figures, never a zero. So has a cut whose lines cannot
     make its total, after a second reading: a turn may be written in the middle of the first.
   - What is left out is said: the lines past the limit (`more`) and the parts of a line past it
@@ -105,6 +110,10 @@
 
 ### Changed
 
+- **A search for a name handed to the reports is called with `near`** (`SearchName`), and has to take it:
+  `search_name(query, entries, said=..., near=...)`. It is `True` for who sees everybody and `False` for who
+  sees only their own figures, and then only a whole registered name, or an id, may be `"sure"`. A search
+  that does not take it is a search that failed, so it finds nobody.
 - **`Subscription.monthly_token_limit` defaults to `None`, and no longer to `0`.** `0` is read as "no
   monthly quota", so a subscription that declared nothing was an unlimited one. `None` is an allowance
   nobody stated: `evaluate_budget` refuses it, and a gate of your own takes the plan's. A durable store

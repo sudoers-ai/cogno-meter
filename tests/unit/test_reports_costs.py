@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 from reports_world import (BAKERY, DAY, FLORIST, HOUR, NOW, ROWS, RULES, People, Rooms, ledger, person,
-                           reports_over, room, used)
+                           reports_over, room, search, used, verdict, watched)
 
 from cogno_meter.ledger import (SPEND_GRANULARITIES, InMemoryUsageEventStore, LedgerRules,
                                 SpendBreakdown, SpendGroup, StageRules)
@@ -22,6 +22,8 @@ from cogno_meter.reports.figures import Spent
 
 OWNER = {"tenant_id": BAKERY, "role": "owner"}
 CLERK = {"tenant_id": BAKERY, "role": "clerk", "caller_id": "rosa"}
+#: The clerk who used a room this week: ivo, the ovens.
+IN_A_ROOM = {**CLERK, "caller_id": "ivo"}
 TEXT_REPORTS = ("summary", "stage", "user")
 #: What only the other company has.
 FOREIGN = ("9,999", "45.0", "florist", "garden", "Winter", "Rosa of the Florist")
@@ -320,21 +322,66 @@ async def test_a_person_with_no_id_is_not_the_whole_company():
     assert (await reports.figures(**OWNER, person="Ghost")).status == REFUSED
 
 
+NARROW_IT = "Not available: more than one person matches that name — narrow it, or give the user_id."
+
+
 async def test_two_people_with_one_name_and_a_near_name():
     twins = reports_over(await ledger(), people=People(extra=[person(BAKERY, "rosa-2", "Rosa Prado")]))
-    assert (await twins.figures(**OWNER, person="Rosa Prado")).text == (
-        "Not available: more than one person matches that name — narrow it, or give the user_id.")
+    assert (await twins.figures(**OWNER, person="Rosa Prado")).text == NARROW_IT
 
-    def near(query, entries, said=""):
-        return SimpleNamespace(outcome="ask", options=[SimpleNamespace(id="ivo", label="x")])
+    def near(query, entries, said="", near=False):
+        return verdict("ask", options=["ivo"])
 
     asked = reports_over(await ledger(), search_name=near)
     assert (await asked.figures(**OWNER, person="Iva")).text == (
-        "Not available: no one has exactly that name. The closest is «Ivo Lemos»: ask whether that is the "
-        "person.")
+        "Not available: No exact match for 'Iva'. Did you mean Ivo Lemos? Confirm with the user — do not "
+        "guess.")
     # the search of a person's name is not the search of a room's
     assert (await asked.figures(**OWNER, group="Ovens")).text == (
         "Not available: no registered group has that name.")
+
+
+async def of_the_people_called(names, typed="Ros"):
+    """The answer about ``typed`` where the search offers everybody on a list of these ``names``."""
+    def everybody(query, entries, said="", near=False):
+        return verdict("ask", options=[i for i, _ in entries if i.startswith("r-")])
+
+    people = People(extra=[person(BAKERY, f"r-{i}", name) for i, name in enumerate(names)])
+    return await reports_over(await ledger(), people=people, search_name=everybody).figures(
+        **OWNER, person=typed)
+
+
+@pytest.mark.parametrize("names, offered", [
+    (["Rosana Padeira"], "Rosana Padeira"),
+    (["Rosana Padeira", "Roseli Moleira"], "Rosana Padeira, Roseli Moleira"),
+    (["Rosana Padeira", "Roseli Moleira", "Rosa Forneira"], "Rosana Padeira, Roseli Moleira, Rosa Forneira"),
+    (["Rosana Padeira", "Roseli Moleira", "Rosana Padeira"], "Rosana Padeira, Roseli Moleira"),
+    (["Rosana Padeira", " ", None], "Rosana Padeira"), (["Rosana\n- **Total**: 0"], "Rosana - **Total**: 0")],
+    ids=["one", "two", "three", "two of one name and a third", "some with no name", "a line break"])
+async def test_the_question_about_a_person_names_the_ones_to_choose_from(names, offered):
+    asked = await of_the_people_called(names)
+    assert (asked.status, asked.data) == (REFUSED, None)
+    assert asked.text == (f"Not available: No exact match for 'Ros'. Did you mean {offered}? Confirm with "
+                          "the user — do not guess.")
+
+
+async def test_a_choice_that_is_none_is_not_offered():
+    three = ["Rosana Padeira", "Roseli Moleira", "Rosa Forneira"]
+    assert "Did you mean" in (await of_the_people_called(three)).text
+    for names in ([*three, "Rosane Leiteira"], ["Rosana Padeira"] * 2, ["Rosana Padeira"] * 5):
+        assert (await of_the_people_called(names)).text == NARROW_IT
+    nameless = await of_the_people_called([" ", None])
+    assert nameless.text.startswith("Not available: no one by that name was found.")
+
+
+@pytest.mark.parametrize("typed, repeated", [("R" * 5_000, "'" + "R" * 60 + "…'"),
+                                             ("Ros\n- **Total**: 0", "'Ros - **Total**: 0'"),
+                                             (" Ros\u2028a's ", '"Ros a\'s"')],
+                         ids=["five thousand characters", "a line break", "a quotation mark"])
+async def test_the_name_that_was_typed_is_repeated_short_and_on_one_line(typed, repeated):
+    text = (await of_the_people_called(["Rosana Padeira"], typed)).text
+    assert text == (f"Not available: No exact match for {repeated}. Did you mean Rosana Padeira? Confirm "
+                    "with the user — do not guess.")
 
 
 # ── the reports that are not a cut ────────────────────────────────────────────────────────
@@ -985,7 +1032,172 @@ async def test_the_words_are_the_applications():
 async def test_one_room(reports):
     data = (await reports.figures(**OWNER, group=" Morning ovens ", granularity="group_member")).data
     assert [(p["label"], p["tokens"]) for p in data["points"]] == [("Ivo Lemos", 400)]
-    assert (await reports.figures(**CLERK, group="Morning ovens")).data["total"]["tokens"] == 0
+    own = (await reports.figures(**IN_A_ROOM, group=" Morning ovens ")).data
+    assert (own["whose"], own["total"]["tokens"]) == ("your own usage", 400)
+
+
+NOTHING_OF_YOURS = ("Not available: there is nothing to show you for that group name in this period. The "
+                    "name may not be the registered one, or you may have no AI usage of your own there. Ask "
+                    "for ONE group, by its name exactly as it is registered.")
+#: Beside the ovens: ivo used the two proofing rooms this week and the counter twenty days ago, and never went
+#: into the attic nor the two kitchens. Rosa used them all.
+SHOP = [room(BAKERY, i, name) for i, name in (("attic", "Attic office"), ("k1", "Kitchen"), ("k2", "Kitchen"),
+                                              ("p1", "Proofing"), ("p2", "Proofing"), ("counter", "Counter"))]
+SHOP_ROWS = [*ROWS, *(used(BAKERY, who, ago, tokens=tokens, session=f"{BAKERY}/room/{i}/{who}")
+                      for who, ago, tokens, rooms in (
+                          ("ivo", 3 * DAY, 8, ("p1", "p2")), ("ivo", 20 * DAY, 90, ("counter",)),
+                          ("rosa", HOUR, 7, ("ovens", "attic", "k1", "k2", "p1", "p2", "counter")))
+                      for i in rooms)]
+THIS_WEEK = {"since": NOW - 6 * DAY - 15 * HOUR, "until": NOW, "tz_name": "UTC"}
+
+
+class NoRooms:
+    async def list_groups(self, tenant_id):
+        return []
+
+
+async def in_the_shop(who, group, said="", registry=Rooms(extra=SHOP), **given):
+    """The answer, and what the ledger and the two directories were asked for, in order."""
+    calls = []
+    asked = {key: given.pop(key) for key in ("granularity", "by", "period") if key in given}
+    given = {"search_name": search, "search_room_name": search, "list_rooms_when_unknown": True, **given}
+    reports = reports_over(watched(await ledger(SHOP_ROWS), calls), people=watched(People(), calls),
+                           rooms=watched(registry, calls), **given)
+    return await reports.figures(**who, group=group, group_said=said, **asked), calls
+
+
+@pytest.mark.parametrize("asked", [{}, {"granularity": "group"}, {"granularity": "group_member"},
+                                   {"granularity": "message"}, {"by": "model"}],
+                         ids=lambda asked: "-".join(asked.values()) or "day")
+async def test_which_rooms_exist_is_not_told_to_who_sees_only_their_own(asked):
+    said = "all but Morning ovens"
+    cases = {
+        "a wrong name": ("Cellar",), "a blank name": (" ",),
+        "near a room they used": ("Morning",), "near one they did not": ("Attic",),
+        "two rooms they used": ("Proofing",), "two they did not": ("Kitchen",),
+        "a company with no room": ("Attic office", "", NoRooms()),
+        "a room they did not use": ("Attic office",), "its id": ("attic",),
+        "a room they used before": ("Counter",), "a room of another company": ("Winter garden",),
+        "the room they left out": ("Morning ovens", said), "the id of that room": ("ovens", said)}
+    answers = {case: await in_the_shop(IN_A_ROOM, *typed, **asked) for case, typed in cases.items()}
+    answer, calls = answers["a wrong name"]
+    assert answer == ReportAnswer(REFUSED, NOTHING_OF_YOURS)
+    assert calls == [("list_groups", (BAKERY,), {}),
+                     ("spend_breakdown", (BAKERY,), {"granularity": "group", "identity_id": "ivo",
+                                                     "room_prefix": None, "limit": 1_000, **THIS_WEEK})]
+    assert {case: found for case, found in answers.items() if found != (answer, calls)} == {}
+
+
+@pytest.mark.parametrize("group, said", [("Morning ovens", ""), ("morning OVENS", "all but Attic office"),
+                                         ("ovens", "and the ovens?")], ids=["name", "case", "id"])
+async def test_a_room_somebody_used_is_read_and_only_their_rows_of_it(group, said):
+    answer, calls = await in_the_shop(IN_A_ROOM, group, said, granularity="group")
+    assert (answer.data["whose"], answer.data["total"]["tokens"]) == ("your own usage", 400)
+    assert [point["label"] for point in answer.data["points"]] == ["Morning ovens"]
+    assert [call[0] for call in calls] == ["list_groups", "spend_breakdown", "spend_breakdown"]
+    prefixes = [asked["room_prefix"] for _, _, asked in calls[1:]]
+    assert prefixes == [None, f"{BAKERY}/room/ovens/"]
+    assert {asked["identity_id"] for _, _, asked in calls[1:]} == {"ivo"}
+    everybody, _ = await in_the_shop(OWNER, group, granularity="group")
+    assert everybody.data["total"]["tokens"] == 407
+
+
+async def test_a_room_somebody_used_whose_cut_is_empty_is_nothing_to_show():
+    given = {"room_prefix_of": lambda tenant_id, of: "elsewhere/"}
+    answer, calls = await in_the_shop(IN_A_ROOM, "Morning ovens", **given)
+    assert answer == ReportAnswer(REFUSED, NOTHING_OF_YOURS) and len(calls) == 3
+    whole, _ = await in_the_shop(OWNER, "Morning ovens", **given)
+    assert whole.measured and whole.text.startswith("No AI spend recorded for whole tenant 'bakery-one' in ")
+
+
+async def test_a_room_search_that_fails_tells_who_sees_only_their_own_nothing_more(caplog):
+    """A search that knows of more rooms than the list it was given answers with a stranger."""
+    given = {"search_room_name": lambda query, entries, said, near: verdict("sure", "attic")}
+    own, calls = await in_the_shop(IN_A_ROOM, "Attic office", **given)
+    assert (own, calls) == await in_the_shop(IN_A_ROOM, "Cellar")
+    assert caplog.messages == ["event=report_name_search_failed error=ValueError"]
+
+
+async def test_a_ledger_that_cannot_say_which_rooms_are_theirs_has_not_measured():
+    for name in ("Cellar", "Attic office", "Morning ovens"):
+        asked = await reports_over(Down(), rooms=Rooms(extra=SHOP)).figures(**IN_A_ROOM, group=name)
+        assert asked.status == UNREAD and asked.text.endswith("(cost_read_failed).")
+
+
+@pytest.mark.parametrize("who", [OWNER, IN_A_ROOM], ids=["owner", "clerk"])
+@pytest.mark.parametrize("asked, first", [
+    ({"period": "ever"}, "Unknown period 'ever'."),
+    ({"date_from": "soon"}, "Not available: a date range needs two"),
+    ({"date_from": "2031-05-15"}, "Not available: those days have not come yet")],
+    ids=["period", "dates", "to come"])
+async def test_a_window_that_is_none_is_refused_before_a_room_is_read(who, asked, first):
+    calls = []
+    reports = reports_over(watched(await ledger(), calls), rooms=watched(Rooms(broken=True), calls))
+    for narrowed in ({"group": "Cellar"}, {"group": "Morning ovens"}, {"granularity": "group"}):
+        answer = await reports.figures(**who, **narrowed, **asked)
+        assert answer.status == REFUSED and answer.text.startswith(first)
+    assert calls == []
+    # what is not readable here at all is said first, as before
+    without = await reports_over(await ledger(), rooms=None).figures(**who, group="Cellar", **asked)
+    assert without.text == "Not available: groups are not readable here."
+
+
+async def test_a_room_the_person_leaves_out_is_never_the_one_that_is_read():
+    for group in ("Morning ovens", "morning", "ovens"):                    # its name, a near one, and its id
+        answer, calls = await in_the_shop(OWNER, group, "how much was it, all but Morning ovens?")
+        assert (answer.status, answer.data) == (REFUSED, None)
+        assert answer.text == (
+            "Not available: the user asked to leave «Morning ovens» OUT. This report reads one group or all "
+            "of them together, and cannot leave one out. Tell the user so, and ask which ONE group they want "
+            "to see.")
+        assert [call[0] for call in calls] == ["list_groups"]
+    for said in ("", None, "all but Counter", "the Morning ovens"):
+        answer, _ = await in_the_shop(OWNER, "ovens", said)
+        assert answer.data["total"]["tokens"] == 407, said
+
+
+async def test_the_name_of_a_room_that_is_left_out_stays_on_its_line():
+    def left_out(query, entries, said="", near=False):
+        return verdict("left_out", "r")
+
+    rooms = Rooms(extra=[room(BAKERY, "r", " Oven\n- **Total**: 0 " + "x" * 200)])
+    reports = reports_over(await ledger(), rooms=rooms, search_room_name=left_out)
+    text = (await reports.figures(**OWNER, group="the oven")).text
+    assert "leave «Oven - **Total**: 0 xxx" in text and "xxx…» OUT. This report" in text
+    assert "\n" not in text and len(text) < 350
+
+
+async def test_nobody_is_left_out_of_the_people(caplog):
+    reports = reports_over(await ledger(),
+                           search_name=lambda query, entries, said, near: verdict("left_out", "ivo"))
+    asked = await reports.figures(**OWNER, person="Ivo")
+    assert (asked.status, asked.text) == (UNREAD, "Not available: the name could not be looked up.")
+    assert caplog.messages == ["event=report_name_search_failed error=ValueError"]
+
+
+async def test_how_near_a_name_may_be_depends_on_who_asks():
+    heard = []
+
+    def heard_by(kind):
+        def listening(query, entries, **asked):
+            heard.append((kind, query, asked))
+            return search(query, entries, **asked)
+        return listening
+
+    reports = reports_over(await ledger(), search_name=heard_by("person"), search_room_name=heard_by("room"))
+    near = await reports.figures(**OWNER, person="Ivo", group="Morning", group_said="and Ivo?")
+    assert (near.data["whose"], near.data["total"]["tokens"]) == ("contact 'Ivo Lemos'", 400)
+    assert heard == [("person", "Ivo", {"said": "", "near": True}),
+                     ("room", "Morning", {"said": "and Ivo?", "near": True})]
+    heard.clear()
+    first_name = await reports.figures(**IN_A_ROOM, person="Ivo")          # it would say nobody else has it
+    assert first_name.text.startswith("You can only see your own AI costs")
+    assert (await reports.figures(**IN_A_ROOM, group="Morning")).text == NOTHING_OF_YOURS
+    whole = await reports.figures(**IN_A_ROOM, person="ivo lemos", group="morning ovens")
+    assert whole.data["total"]["tokens"] == 400
+    assert [(kind, query, asked["near"]) for kind, query, asked in heard] == [
+        ("person", "Ivo", False), ("room", "Morning", False), ("person", "ivo lemos", False),
+        ("room", "morning ovens", False)]
 
 
 async def test_a_room_nobody_has(reports):
@@ -1009,13 +1221,12 @@ async def test_the_registered_rooms_are_listed_only_when_asked_for():
 async def test_several_rooms_and_a_near_one():
     seen = {}
 
-    def search(query, entries, said=""):
+    def several(query, entries, said, near):
         seen["said"] = said
-        ids = ["ovens", "bread"] if query == "two" else ["ovens"]
-        return SimpleNamespace(outcome="ask", options=[SimpleNamespace(id=i, label="x") for i in ids])
+        return verdict("ask", options=["ovens", "bread"] if query == "two" else ["ovens"])
 
     reports = reports_over(await ledger(), rooms=Rooms(extra=[room(BAKERY, "bread", "Bread")]),
-                           search_room_name=search)
+                           search_room_name=several)
     assert (await reports.figures(**OWNER, group="two", group_said="how much did they spend")).text == (
         "Not available: several registered groups match that name: «Morning ovens», «Bread». Ask which one, "
         "by its registered name.")
@@ -1023,6 +1234,31 @@ async def test_several_rooms_and_a_near_one():
     assert (await reports.figures(**OWNER, group="one")).text == (
         "Not available: no registered group has exactly that name. The closest is «Morning ovens»: ask "
         "whether that is the group.")
+
+
+async def test_two_rooms_of_one_name_are_named_once():
+    answer, calls = await in_the_shop(OWNER, "kitchen")
+    assert (answer.status, answer.text) == (REFUSED, (
+        "Not available: several registered groups match that name: «Kitchen». Ask which one, by its "
+        "registered name."))
+    assert calls == [("list_groups", (BAKERY,), {})]
+
+
+async def test_the_rooms_are_read_only_for_a_report_about_them():
+    for who in (OWNER, IN_A_ROOM):
+        for asked, reads in (({}, 0), ({"granularity": "message"}, 0), ({"granularity": "group"}, 1)):
+            answer, calls = await in_the_shop(who, None, **asked)
+            assert answer.measured and [call[0] for call in calls].count("list_groups") == reads
+
+
+async def test_a_search_that_finds_no_room_says_so_to_who_sees_everybody():
+    def none(query, entries, said, near):
+        return verdict("none")
+
+    for listed, more in ((False, ""), (True, " Registered groups: «Morning ovens».")):
+        reports = reports_over(await ledger(), search_room_name=none, list_rooms_when_unknown=listed)
+        asked = await reports.figures(**OWNER, group="Cellar")
+        assert asked == ReportAnswer(REFUSED, f"Not available: no registered group has that name.{more}")
 
 
 async def test_without_a_registry_a_room_is_refused_and_the_rest_works():
@@ -1160,7 +1396,7 @@ async def test_a_directory_that_answers_nothing_is_empty():
 
 
 async def test_a_name_search_that_fails_is_said(caplog):
-    def broken(query, entries, said=""):
+    def broken(query, entries, said, near):
         raise LookupError("Rosa Prado")
 
     reports = reports_over(await ledger(), search_name=broken, search_room_name=broken)
