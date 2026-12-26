@@ -264,8 +264,9 @@ class CostReports:
 
         ``data`` is ``{"kind": "ai_cost", "currency": "BRL", "granularity", "by", "scope", "whose",
         "period": {"name", "label", "first_day", "last_day", "tz"}, "is_time_series", "total": {"tokens",
-        "cost_brl", "calls"}, "points": [{"key", "label", "tokens", "cost_brl", "calls", "series"?}],
-        "points_total", "line_cap", "more", "loose", "message_count"}``, not rounded.
+        "cost_brl", "calls"}, "points": [{"key", "label", "tokens", "cost_brl", "calls", "series"?,
+        "series_more"?}], "points_total", "line_cap", "more", "loose", "message_count"}``, not rounded.
+        ``more`` is what the lines left out add up to, and ``series_more`` the same of the parts of a line.
 
         ``date_from`` and ``date_to`` win over ``period``, and ``period`` over ``period_days``. Every window
         ends today: ``last_day`` is never a day that has not come yet. ``group`` is
@@ -479,11 +480,16 @@ class CostReports:
         for group in shown:
             point = point_of(group, cut, names, show_person=show_person)
             if split:
-                parts = (await self._bucket_parts(ledger, scope, group, cut, split, window, prefix)
-                         if timed else group.by_model)
-                if not timed and not same_figures(parts, group):
+                parts, unread_parts = group.by_model, 0
+                if timed:
+                    read = await self._bucket_parts(ledger, scope, group, cut, split, window, prefix)
+                    parts, unread_parts = read.groups, read.group_count - len(read.groups)
+                elif not same_figures(parts, group):
                     raise _OpenSum
                 point["series"] = [point_of(part, split, names) for part in models_only(parts, split)]
+                rest = remainder(point, None, point["series"], unread_parts)
+                if rest is not None and (rest["tokens"] or rest["cost_brl"]):
+                    point["series_more"] = rest
             data["points"].append(point)
         if found.loose_calls:
             data["loose"] = {"tokens": usable_number(found.loose_tokens, "loose_tokens"),
@@ -494,7 +500,7 @@ class CostReports:
         return data
 
     async def _bucket_parts(self, ledger: SpendReads, scope: _Scope, line: SpendGroup, cut: str, split: str,
-                            window: CostWindow, prefix: Optional[str]) -> "Sequence[SpendGroup]":
+                            window: CostWindow, prefix: Optional[str]) -> SpendBreakdown:
         """One time bucket cut by ``split``: the same person and the same room, on its own stretch."""
         since, until = bucket_bounds(line.key, cut, window, zone_of=self._rules.zone_of)
         parts = await ledger.spend_breakdown(
@@ -502,7 +508,7 @@ class CostReports:
             identity_id=scope.identity_id, room_prefix=prefix, limit=MAX_COST_LINES)
         if not adds_up(parts, MAX_COST_LINES) or not same_figures([parts], line):
             raise _OpenSum
-        return parts.groups
+        return parts
 
     # ── the reports that are not a cut ────────────────────────────────────────────────────
     async def _spend_of(self, tenant_id: str, identity_id: Optional[str],

@@ -470,6 +470,35 @@ async def test_the_parts_of_a_line_add_up_to_it(reports, cut):
         assert sum(part["cost_brl"] for part in point["series"]) == pytest.approx(point["cost_brl"])
 
 
+@pytest.mark.parametrize("models, more", [(31, None), (32, 1), (40, 9)])
+@pytest.mark.parametrize("cut", ["day", "week", "month"])
+async def test_the_parts_left_out_of_a_line_are_said(cut, models, more):
+    rows = [used(BAKERY, "rosa", HOUR, tokens=10 + i, usd=0.001 * (i + 1), model=f"m{i:02d}")
+            for i in range(models)]
+    answer = await reports_over(await ledger(rows)).figures(**OWNER, granularity=cut, by="model", period="today")
+    point = answer.data["points"][0]
+    assert (len(point["series"]), point.get("series_more", {}).get("count")) == (31, more)
+    parts = [*point["series"], *([point["series_more"]] if more else [])]
+    for figure in ("tokens", "cost_brl"):
+        assert sum(part[figure] for part in parts) == pytest.approx(point[figure])
+    said = [line for line in answer.text.splitlines() if "more" in line]
+    assert said == {None: [], 1: ["  - … and 1 more model: 10 tokens | R$ 0.0050"],
+                    9: ["  - … and 9 more models: 126 tokens | R$ 0.2250"]}[more]
+
+
+async def test_a_split_that_is_not_by_time_shows_every_part():
+    rows = [used(BAKERY, "rosa", HOUR, tokens=10, usd=0.001, model=f"m{i:02d}") for i in range(40)]
+    point = (await reports_over(await ledger(rows)).figures(**OWNER, granularity="user", by="model")).data["points"][0]
+    assert len(point["series"]) == 40 and "series_more" not in point
+
+
+async def test_models_that_spent_nothing_are_not_a_part_left_out():
+    rows = [used(BAKERY, "rosa", HOUR, tokens=0 if i > 30 else 10, usd=0.0 if i > 30 else 0.001, model=f"m{i:02d}")
+            for i in range(40)]
+    answer = await reports_over(await ledger(rows)).figures(**OWNER, by="model", period="today")
+    assert "series_more" not in answer.data["points"][0] and "more" not in answer.text
+
+
 async def test_a_split_keeps_the_person_and_the_room(reports):
     data = (await reports.figures(**OWNER, by="model", user_id="rosa")).data
     assert {part["label"] for point in data["points"] for part in point["series"]} == {"m-small"}

@@ -220,6 +220,10 @@ def render(data: "Mapping[str, Any]", numbers: str) -> str:
     for point in data["points"]:
         lines.append(f"- {point['label']}: {figures(point)}")
         lines += [f"  - {part['label']}: {figures(part)}" for part in point.get("series") or ()]
+        rest = point.get("series_more")
+        if rest:
+            lines.append(f"  - … and {rest['count']} more {UNIT_NAMES[data['by']][rest['count'] != 1]}: "
+                         f"{figures(rest)}")
     more, loose = data["more"], data["loose"]
     if more:
         lines.append(f"- … and {more['count']} more {many if more['count'] != 1 else one}: "

@@ -69,9 +69,9 @@ An answer carries its **status**:
    sees everybody are the company's: with a person named they are `REFUSED`, and never the company's total.
    `dimension="user"`, or a `granularity`, answers for one person.
 6. **The lines add up.** A report of many lines is cut at 31, and says how many more there are and what
-   they cost. When the lines cannot make the total (a turn was written in the middle of the read, or the
-   store lost a line) the cut is read once more, and one that is still open is `UNREAD`: never a negative
-   remainder, and never a zero.
+   they cost (`more`). The parts of a line are cut and said the same way (`series_more`). When the lines
+   cannot make the total (a turn was written in the middle of the read, or the store lost a line) the cut is
+   read once more, and one that is still open is `UNREAD`: never a negative remainder, and never a zero.
 
 `CostReports` names every way to be less strict:
 
