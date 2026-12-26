@@ -13,7 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from cogno_meter import Plan, PriceBook, ledger
+from cogno_meter import BudgetInputs, Plan, PriceBook, evaluate_budget, ledger
 from cogno_meter.ledger import (
     SKILL_KEY_CONVERSATION,
     InMemoryUsageEventStore,
@@ -999,8 +999,25 @@ async def test_a_hard_limit_closes_at_the_allowance():
     assert await limited(1).meter.allow(US) is True                        # one token is a grant
 
 
-@pytest.mark.parametrize("limit", [None, 0, -5, math.inf], ids=["no-plan", "zero", "minus", "inf"])
-async def test_a_plan_that_grants_nothing_is_not_an_open_door(limit):
+@pytest.mark.parametrize("price", [0.0, 0.5, 3.0])
+@pytest.mark.parametrize("used", [0, 1, 50_000_000])
+@pytest.mark.parametrize("limit", [0, 0.0])
+async def test_an_allowance_of_zero_is_no_quota_here_and_in_the_pure_decision(limit, used, price):
+    """Whatever was used and at any price, :func:`evaluate_budget` reads a stated 0 as no monthly quota."""
+    books = Books(plan_for=lambda scope: Plan("open", limit, price), hard_limit=True)
+    await books.meter.record_events([row(tokens_in=used, total_tokens=used)], tenant_id=US)
+    assert not evaluate_budget(BudgetInputs(monthly_token_limit=limit, monthly_tokens_used=used,
+                                            overage_price=price)).blocked
+    assert await books.meter.allow(US) is True
+
+
+async def test_an_allowance_nobody_stated_is_not_zero():
+    unstated = Books(plan_for=lambda scope: Plan("half", None, 1.0), hard_limit=True)
+    assert await unstated.meter.allow(US) is False
+
+
+@pytest.mark.parametrize("limit", [None, -5, math.inf], ids=["no-plan", "minus", "inf"])
+async def test_a_plan_that_says_no_limit_in_no_known_way_is_not_an_open_door(limit):
     assert await limited(limit).meter.allow(US) is False
     assert await limited(limit, no_allowance_is_unlimited=True).meter.allow(US) is True
 

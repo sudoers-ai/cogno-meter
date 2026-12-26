@@ -292,9 +292,11 @@ class Meter:
         """Whether ``scope`` may run another turn. Always, without ``hard_limit``: overage is
         charged and not blocked.
 
-        With it, a company whose plan cannot be read, or grants nothing, is NOT allowed.
-        ``no_allowance_is_unlimited=True`` reads both as "no limit" — unsafe: a plan that failed to
-        load then runs for free without end."""
+        An allowance of ``0`` is no monthly quota, as in :func:`cogno_meter.evaluate_budget`, and
+        never stops a turn. One that is absent, negative or infinite was not stated: the company is
+        NOT allowed. ``no_allowance_is_unlimited=True`` reads a company with no plan, and a negative
+        or infinite allowance, as "no limit" — unsafe: a plan that failed to load then runs for free
+        without end."""
         if not self._hard_limit or self._plan_for is None:
             return True
         self._named(scope, "scope")
@@ -304,7 +306,9 @@ class Meter:
         limit = plan.monthly_token_limit
         if isinstance(limit, bool) or not isinstance(limit, (int, float)):
             return False
-        if limit <= 0 or limit == math.inf:
+        if limit == 0:
+            return True
+        if limit < 0 or limit == math.inf:
             return self._no_allowance_is_unlimited
         return await self._store.total(scope, self._period_fn()) < limit
 
