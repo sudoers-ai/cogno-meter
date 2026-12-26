@@ -616,6 +616,132 @@ async def test_the_day_figure_is_asked_for_one_company_one_person_and_one_day():
     assert asked == [{"tenant_id": BAKERY, "identity_id": who, "window_s": 86_400.0} for who in (None, "rosa")]
 
 
+# ── a sum that does not close ─────────────────────────────────────────────────────────────
+class InTheMiddle:
+    """A store whose total, or whose parts, were read before a turn was written, and its lines after it:
+    the first ``times`` reads that ``splits`` picks see it so, and the others see the turn everywhere."""
+
+    def __init__(self, before, after, *, times=99, splits=False):
+        self.before, self.after, self.times, self.splits, self.reads = before, after, times, splits, 0
+
+    async def spend_breakdown(self, tenant_id, **asked):
+        lines = await self.after.spend_breakdown(tenant_id, **asked)
+        if self.splits != (asked["granularity"] == "model"):
+            return lines
+        self.reads += 1
+        total = await self.before.spend_breakdown(tenant_id, **asked)
+        if self.reads > self.times:
+            return lines
+        return total if self.splits else replace(total, groups=lines.groups, group_count=lines.group_count)
+
+
+async def in_the_middle(rows=(), **given):
+    early = [*rows, *(used(BAKERY, f"p{i:02d}", HOUR, tokens=10, usd=0.001) for i in range(40))]
+    late = used(BAKERY, "p00", HOUR / 2, tokens=500, usd=0.1)
+    return InTheMiddle(await ledger(early), await ledger([*early, late]), **given)
+
+
+@pytest.mark.parametrize("cut", ["day", "week", "month", "user", "persona", "session"])
+async def test_a_turn_written_in_the_middle_of_a_read_is_read_again(cut):
+    store = await in_the_middle(times=1)
+    answer = await reports_over(store).figures(**OWNER, granularity=cut)
+    assert (answer.status, answer.data["total"]["tokens"], store.reads) == (MEASURED, 900, 2)
+
+
+@pytest.mark.parametrize("cut", ["day", "week", "month", "user", "persona", "session"])
+async def test_a_sum_that_never_closes_is_not_measured_and_never_negative(cut, caplog):
+    store = await in_the_middle()
+    answer = await reports_over(store).figures(**OWNER, granularity=cut)
+    assert (answer.status, answer.data, store.reads) == (UNREAD, None, 2)
+    assert answer.text == "Error executing token cost analytics (cost_read_failed)."
+    assert caplog.messages == ["event=cost_report_failed error=_OpenSum"]
+
+
+async def test_the_first_turn_of_a_window_written_in_the_middle_is_not_a_zero():
+    turn = used(BAKERY, "rosa", HOUR)
+    for times, expected in ((1, (MEASURED, 100)), (9, (UNREAD, None))):
+        answer = await reports_over(InTheMiddle(await ledger([]), await ledger([turn]), times=times)).figures(
+            **OWNER, granularity="day")
+        assert (answer.status, answer.data and answer.data["total"]["tokens"]) == expected
+
+
+@pytest.mark.parametrize("cut", ["day", "week", "user", "model", "message"])
+async def test_a_line_the_store_lost_is_not_a_zero_and_not_a_remainder(cut):
+    store = await ledger([*ROWS, used(BAKERY, "ivo", 8 * DAY, session="s")])
+
+    class Short:
+        async def spend_breakdown(self, *args, **asked):
+            found = await store.spend_breakdown(*args, **asked)
+            return replace(found, groups=found.groups[1:])
+
+    answer = await reports_over(Short()).figures(**OWNER, granularity=cut, period="last_30_days")
+    assert (answer.status, answer.data) == (UNREAD, None)
+
+
+@pytest.mark.parametrize("changed", [{"group_count": 999}, {"group_count": None}, {"group_count": -3},
+                                     {"tokens": 579}, {"tokens": 581}, {"calls": 3}, {"calls": 5},
+                                     {"cost_brl": 0.65}, {"cost_brl": 0.67}, {"loose_tokens": 1},
+                                     {"loose_calls": 1}, {"loose_cost_brl": 0.01}],
+                         ids=lambda changed: "-".join(f"{k}={v}" for k, v in changed.items()))
+@pytest.mark.parametrize("cut", ["user", "day"])
+async def test_figures_that_do_not_meet_are_not_measured(changed, cut):
+    store = await ledger()
+
+    class Off:
+        async def spend_breakdown(self, *args, **asked):
+            return replace(await store.spend_breakdown(*args, **asked), **changed)
+
+    assert (await reports_over(Off()).figures(**OWNER, granularity=cut)).status == UNREAD
+
+
+@pytest.mark.parametrize("changed", [{"calls": 32}, {"tokens": 300}, {"cost_brl": 0.1}],
+                         ids=["fewer calls than lines", "tokens", "cost"])
+async def test_the_lines_left_out_hold_what_a_line_holds(changed):
+    store = await ledger([used(BAKERY, f"p{i:02d}", HOUR, tokens=10, usd=0.001) for i in range(40)])
+
+    class Off:
+        async def spend_breakdown(self, *args, **asked):
+            return replace(await store.spend_breakdown(*args, **asked), **changed)
+
+    assert (await reports_over(store).figures(**OWNER, granularity="user")).data["more"]["tokens"] == 90
+    assert (await reports_over(Off()).figures(**OWNER, granularity="user")).status == UNREAD
+
+
+async def test_the_parts_of_a_line_are_read_again_too():
+    for times, status, reads in ((1, MEASURED, 8), (99, UNREAD, 2)):
+        store = await in_the_middle(times=times, splits=True)
+        answer = await reports_over(store).figures(**OWNER, granularity="day", by="model")
+        assert (answer.status, store.reads) == (status, reads)
+    assert answer.data is None
+
+
+@pytest.mark.parametrize("figure, off", [("tokens", 1), ("cost_brl", 0.01), ("calls", 1)])
+async def test_the_parts_a_store_hands_over_make_the_line(figure, off):
+    store = await ledger()
+
+    class Off:
+        async def spend_breakdown(self, *args, **asked):
+            found = await store.spend_breakdown(*args, **asked)
+            groups = [replace(g, by_model=(replace(g.by_model[0], **{figure: getattr(g.by_model[0], figure) + off}),
+                                           *g.by_model[1:])) for g in found.groups]
+            return replace(found, groups=tuple(groups))
+
+    assert (await reports_over(Off()).figures(**OWNER, granularity="user", by="model")).status == UNREAD
+
+
+async def test_what_a_sum_of_floats_leaves_over_is_not_an_open_sum():
+    rows = [used(BAKERY, f"p{i % 45}", i * HOUR / 9, tokens=i, usd=0.1 + i * 1e-7, model=f"m{i % 7}",
+                 session=f"s{i % 50}" if i % 3 else "", persona=f"q{i % 40}") for i in range(900)]
+    reports = reports_over(await ledger(rows))
+    for cut in ("message", "day", "session", "persona", "user", "month", "week", "model"):
+        for limit in (0, 1, 7):
+            data = (await reports.figures(**OWNER, granularity=cut, limit=limit, period="last_30_days")).data
+            for figure in ("tokens", "cost_brl"):
+                rest = sum((data[apart] or {figure: 0})[figure] for apart in ("more", "loose"))
+                shown = sum(point[figure] for point in data["points"])
+                assert shown + rest == pytest.approx(data["total"][figure]) and rest >= 0
+
+
 # ── the lines with no name ────────────────────────────────────────────────────────────────
 async def test_the_lines_with_no_name_say_which_kind_they_are():
     rows = [used(BAKERY, "ghost", HOUR, stage="digest", usd=0.05, session=f"{BAKERY}/room/gone/ghost"),

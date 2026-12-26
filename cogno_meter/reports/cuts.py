@@ -2,20 +2,23 @@
 cogno_meter.reports.cuts — a window of the ledger, cut, as figures and as text.
 
 Both come from one read: :func:`render` writes the text of the same figures a chart would draw, so the two
-cannot disagree. The total is the ledger's own, added up apart from the
-lines, and what is not shown is printed as a remainder: the lines and the remainder add up to it.
+cannot disagree. The total is the ledger's own, added up apart from the lines, and what is not shown is
+printed as a remainder: the lines and the remainder add up to it. A read whose lines cannot make its total
+(:func:`adds_up`) is not reported at all.
 """
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from datetime import datetime, tzinfo
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, Iterable, Mapping, Optional, Sequence
 
-from cogno_meter.ledger.breakdown import TIME_GRANULARITIES, SpendGroup
+from cogno_meter._numbers import usable_number
+from cogno_meter.ledger.breakdown import TIME_GRANULARITIES, SpendBreakdown, SpendGroup
 from cogno_meter.ledger.rules import STAGE_KEY_CONVERSATION, STAGE_KEY_PREFIX, StageRules
 from cogno_meter.reports._text import one_line
-from cogno_meter.reports.figures import count, dust_free, money, spent
+from cogno_meter.reports.figures import Spent, count, dust_free, money, spent
 
 #: The cut of a request that names none.
 DEFAULT_GRANULARITY = "day"
@@ -150,6 +153,42 @@ def point_of(group: SpendGroup, granularity: str, names: LineNames, *,
             "tokens": figures.tokens, "cost_brl": figures.cost_brl, "calls": figures.calls}
 
 
+def _level(one: float, other: float) -> bool:
+    """The same amount, but for the order its floats were added in."""
+    return math.isclose(one, other, rel_tol=1e-9, abs_tol=1e-6)
+
+
+def _sum(rows: "Iterable[Spent]") -> Spent:
+    parts = list(rows)
+    return Spent(sum(p.tokens for p in parts), sum(p.cost_brl for p in parts), sum(p.calls for p in parts))
+
+
+def same_figures(rows: "Iterable[Any]", whole: Any) -> bool:
+    """Whether ``rows`` add up to ``whole``: the parts of a line to the line."""
+    parts, line = _sum(spent(row) for row in rows), spent(whole)
+    return (parts.tokens, parts.calls) == (line.tokens, line.calls) and _level(parts.cost_brl, line.cost_brl)
+
+
+def adds_up(found: SpendBreakdown, cap: int) -> bool:
+    """Whether the lines, the rows that belong to none of them and the lines left out can make the total.
+
+    A store may add up the total in one statement and read the lines in another. A turn written between the
+    two, or an answer that lost a line, leaves figures that do not meet, and what is then left over is no
+    remainder: it can be negative, or a day with spend that reads as a zero. The lines left out are only
+    known by their number, so of them it is asked that there is a reason for them (the read stopped at
+    ``cap``) and that the total still holds a call for each."""
+    loose = Spent(usable_number(found.loose_tokens, "loose_tokens"),
+                  usable_number(found.loose_cost_brl, "loose_cost_brl"),
+                  usable_number(found.loose_calls, "loose_calls"))
+    total, shown = spent(found), _sum([loose, *(spent(group) for group in found.groups)])
+    hidden = usable_number(found.group_count, "group_count") - len(found.groups)
+    level = _level(shown.cost_brl, total.cost_brl)
+    if hidden <= 0:
+        return (shown.tokens, shown.calls) == (total.tokens, total.calls) and level
+    return (len(found.groups) >= cap and shown.tokens <= total.tokens
+            and shown.calls + hidden <= total.calls and (level or shown.cost_brl < total.cost_brl))
+
+
 def remainder(total: "Mapping[str, Any]", loose: "Optional[Mapping[str, Any]]",
               points: "Sequence[Mapping[str, Any]]", hidden: int) -> "Optional[dict[str, Any]]":
     """What the lines not shown add up to."""
@@ -158,8 +197,8 @@ def remainder(total: "Mapping[str, Any]", loose: "Optional[Mapping[str, Any]]",
     apart = loose or {"tokens": 0, "cost_brl": 0.0}
     return {"count": hidden,
             "tokens": total["tokens"] - apart["tokens"] - sum(p["tokens"] for p in points),
-            "cost_brl": dust_free(total["cost_brl"] - apart["cost_brl"]
-                                  - sum(p["cost_brl"] for p in points))}
+            "cost_brl": max(0.0, dust_free(total["cost_brl"] - apart["cost_brl"]
+                                           - sum(p["cost_brl"] for p in points)))}
 
 
 def render(data: "Mapping[str, Any]", numbers: str) -> str:

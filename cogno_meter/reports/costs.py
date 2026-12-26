@@ -15,8 +15,9 @@ person that are not a cut add up their whole history, because that is what the l
 person, and they say so beside the window that was asked for.
 
 **What could not be read is not zero.** A store that fails, or answers something that is no amount, gives an
-answer with the status :data:`~cogno_meter.reports.UNREAD` and no figures. The log carries the class of the
-error and never its text.
+answer with the status :data:`~cogno_meter.reports.UNREAD` and no figures. So does a cut whose lines do not
+make its total: a turn may be written in the middle of a read, so the cut is read once more, and one that is
+still open then was not measured. The log carries the class of the error and never its text.
 """
 
 from __future__ import annotations
@@ -36,8 +37,8 @@ from cogno_meter.reports._text import echo, fold, one_line, text_of, whole
 from cogno_meter.reports.access import Reach, ReachOf, read_reach
 from cogno_meter.reports.answers import ReportAnswer, measured, refused, unread
 from cogno_meter.reports.cuts import (DEFAULT_GRANULARITY, DEFAULT_MESSAGE_LINES, MAX_COST_LINES,
-                                      MODEL_SPLIT_CUTS, SERIES_BY, LineNames, ReportLabels, models_only,
-                                      person_name, point_of, remainder, render)
+                                      MODEL_SPLIT_CUTS, SERIES_BY, LineNames, ReportLabels, adds_up,
+                                      models_only, person_name, point_of, remainder, render, same_figures)
 from cogno_meter.reports.figures import NUMBERS_EN, check_style, count, money, spent
 from cogno_meter.reports.names import ASK, SURE, Found, NameSearchFailed, SearchName, find_by_name
 from cogno_meter.reports.windows import (COST_WINDOWS, MAX_WINDOW_DAYS, CostWindow, bucket_bounds,
@@ -128,6 +129,10 @@ class _NoLedger(Exception):
 
 class _Unusable(Exception):
     """A read answered something that cannot be reported."""
+
+
+class _OpenSum(_Unusable):
+    """The lines of a cut do not make its total, or the parts of a line do not make the line."""
 
 
 @dataclass(frozen=True)
@@ -288,8 +293,11 @@ class CostReports:
             cap = whole(limit) or 0
             if cap <= 0:
                 cap = DEFAULT_MESSAGE_LINES if cut == "message" else MAX_COST_LINES
-            data = await self._read(ledger, scope, cut, split, window, min(cap, MAX_COST_LINES), prefix,
-                                    room_names)
+            asked = (ledger, scope, cut, split, window, min(cap, MAX_COST_LINES), prefix, room_names)
+            try:
+                data = await self._read(*asked)
+            except _OpenSum:                               # written to in the middle of the read: once more
+                data = await self._read(*asked)
             return measured(render(data, self._numbers), data)
         except _NoLedger:
             return unread(_NO_LEDGER)
@@ -426,6 +434,8 @@ class CostReports:
             scope.tenant_id, granularity=cut, since=window.since, until=window.until,
             tz_name=window.tz_name, identity_id=scope.identity_id, room_prefix=prefix, limit=cap,
             by_model=bool(split) and not timed)
+        if not adds_up(found, cap):
+            raise _OpenSum
         everybody = scope.identity_id is None
         show_person = cut == "message" and everybody
         named = show_person or cut in ("group_member", "user") or (scope.everyone and not everybody)
@@ -458,8 +468,10 @@ class CostReports:
         for group in shown:
             point = point_of(group, cut, names, show_person=show_person)
             if split:
-                parts = (await self._bucket_parts(ledger, scope, group.key, cut, split, window, prefix)
+                parts = (await self._bucket_parts(ledger, scope, group, cut, split, window, prefix)
                          if timed else group.by_model)
+                if not timed and not same_figures(parts, group):
+                    raise _OpenSum
                 point["series"] = [point_of(part, split, names) for part in models_only(parts, split)]
             data["points"].append(point)
         if found.loose_calls:
@@ -470,13 +482,15 @@ class CostReports:
         data["more"] = remainder(data["total"], data["loose"], data["points"], lines - len(shown))
         return data
 
-    async def _bucket_parts(self, ledger: SpendReads, scope: _Scope, key: str, cut: str, split: str,
+    async def _bucket_parts(self, ledger: SpendReads, scope: _Scope, line: SpendGroup, cut: str, split: str,
                             window: CostWindow, prefix: Optional[str]) -> "Sequence[SpendGroup]":
         """One time bucket cut by ``split``: the same person and the same room, on its own stretch."""
-        since, until = bucket_bounds(key, cut, window, zone_of=self._rules.zone_of)
+        since, until = bucket_bounds(line.key, cut, window, zone_of=self._rules.zone_of)
         parts = await ledger.spend_breakdown(
             scope.tenant_id, granularity=split, since=since, until=until, tz_name=window.tz_name,
             identity_id=scope.identity_id, room_prefix=prefix, limit=MAX_COST_LINES)
+        if not adds_up(parts, MAX_COST_LINES) or not same_figures([parts], line):
+            raise _OpenSum
         return parts.groups
 
     # ── the reports that are not a cut ────────────────────────────────────────────────────

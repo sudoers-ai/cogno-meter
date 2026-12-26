@@ -46,8 +46,7 @@ def count(value: Any, numbers: str = NUMBERS_EN) -> str:
 
 
 def dust_free(value: float) -> float:
-    """What is left after a subtraction, without the last bits that would print ``-0.0000``. A real
-    negative stays: it is a defect, and it has to be seen."""
+    """What is left after a subtraction, without the last bits that would print ``-0.0000``."""
     return 0.0 if abs(value) < 1e-9 else value
 
 
