@@ -720,10 +720,14 @@ class BudgetGuard:
         except UnreadableValue:
             raise _Unverified(UnverifiedReason.TERMS) from None
         limit = None if limit is not None and limit < 0 else limit
+        rate = None if rate is not None and rate < 0 else rate
         zero_is_unset = self._policy.zero_terms_mean_plan
         if limit is None or (zero_is_unset and limit <= 0):
-            # A row that states no allowance is not complete enough to grant a permission.
-            return plan.monthly_token_limit, plan.overage_price
+            # A row that states no allowance is not complete enough to grant a permission, and is
+            # enough to refuse one: an agreed price of zero is never billed, so the plan's price does
+            # not let the turn past the quota.
+            agreed_free = rate == 0 and not zero_is_unset
+            return plan.monthly_token_limit, 0.0 if agreed_free else plan.overage_price
         if rate is None or (zero_is_unset and rate <= 0):
             rate = plan.overage_price
         return limit, rate

@@ -10,7 +10,7 @@ from guard_catalogue import (CATALOGUE, GROVE, SEED, Ledger, Monthly, Store, con
 from cogno_meter import BudgetInputs, BudgetReason, evaluate_budget
 from cogno_meter.guard import (AUDIT_ACTIONS, BudgetDecision, BudgetGuard, GuardPolicy, OnFailure,
                                PlanCatalogue, QuotaExceededError, TokenCapReason, UnverifiedReason,
-                               default_text, runtime_limits)
+                               default_text, estimate_overage_brl, runtime_limits)
 
 NAN, INF = float("nan"), float("inf")
 WRONG = [None, NAN, INF, -1, True, "0"]
@@ -469,6 +469,34 @@ async def test_a_negotiated_term_above_zero_is_never_replaced_by_the_plan():
 async def test_a_price_without_an_allowance_grants_no_permission():
     sub = subscription("seed", overage_price=2.0)
     assert (await Rig(sub=sub, used=600_000).refused()).reason is BudgetReason.MONTHLY_TOKENS
+
+
+async def test_an_agreed_price_of_zero_stops_at_the_plans_allowance_too():
+    """No allowance in the contract, a price of zero, fifty million tokens used of two million."""
+    free = subscription(overage_price=0.0)
+    assert estimate_overage_brl(50_000_000, free, plan=GROVE) == 0.0       # nobody pays for them
+    assert (await Rig(sub=free, used=50_000_000).refused()).reason is BudgetReason.MONTHLY_TOKENS
+    assert (await Rig(sub=free, used=2_000_000).refused()).reason is BudgetReason.MONTHLY_TOKENS
+    await Rig(sub=free, used=1_999_999).allowed()
+    legacy = subscription(monthly_token_limit=0, overage_price=0.0)        # here zero is "not stated"
+    await Rig(sub=legacy, used=50_000_000, policy={"zero_terms_mean_plan": True}).allowed()
+
+
+@pytest.mark.parametrize("price", [None, 0.0, 0.5])
+@pytest.mark.parametrize("limit", [None, 2_000_000])
+async def test_what_runs_past_the_quota_is_what_is_billed(limit, price):
+    sub = subscription(monthly_token_limit=limit, overage_price=price)
+    owed = estimate_overage_brl(50_000_000, sub, plan=GROVE)
+    if owed:
+        await Rig(sub=sub, used=50_000_000).allowed()
+    else:
+        assert (await Rig(sub=sub, used=50_000_000).refused()
+                ).reason is BudgetReason.MONTHLY_TOKENS
+
+
+async def test_a_negative_price_read_leniently_is_not_stated():
+    sub = subscription(monthly_token_limit=1_000, overage_price=-1)
+    await Rig(sub=sub, used=5_000, policy={"lenient_records": True}).allowed()
 
 
 async def test_the_lenient_contract_is_an_option():
