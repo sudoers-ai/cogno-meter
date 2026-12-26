@@ -118,9 +118,19 @@ async def test_by_stage(reports, dimension):
     answer = await ask(reports, dimension=dimension, granularity="day")
     assert answer.text.startswith("🧩 AI Token Breakdown by Stage/Persona")
     assert answer.evidence == ("role=owner", f"dim={dimension.lower()}")
-    # it is the company's, whoever is named, and its header says so
-    named = await ask(reports, dimension=dimension, person="Nobody Here")
-    assert named.text == answer.text and "(Tenant: bakery-one, " in answer.text
+    assert "(Tenant: bakery-one, " in answer.text
+
+
+@pytest.mark.parametrize("named, first", [
+    ({"user_id": "ivo"}, "Not available: that report is the whole company's."),
+    ({"person": "Ivo Lemos"}, "Not available: that report is the whole company's."),
+    ({"person": "Nobody Here"}, "Not available: no one by that name was found.")], ids=["id", "name", "nobody"])
+async def test_by_stage_of_one_person_is_refused_and_never_the_companys(reports, named, first):
+    answer = await ask(reports, dimension="stage", **named)
+    assert answer.text.startswith(first) and answer.evidence == ("role=owner", "dim=stage")
+    other = await ask(reports, dimension="stage", role="clerk", **named)
+    assert other.text.startswith("You can only see your own AI costs")
+    assert "**ego**: 100" in (await ask(reports, dimension="stage", role="clerk", person="Rosa Prado")).text
 
 
 async def test_a_profile_of_the_person_who_was_named(reports):

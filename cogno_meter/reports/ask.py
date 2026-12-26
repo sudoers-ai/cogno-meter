@@ -139,7 +139,7 @@ async def answer_cost_question(reports: CostReports, question: CostQuestion, *,
                           or (dimension in PERSON_DIMENSIONS and user_id and not asked)):
         answer = await reports.report(
             tenant_id=tenant_id, role=role, caller_id=caller_id, user_id=user_id,
-            person="" if by_stage else person, dimension="stage" if by_stage else "user",
+            person=person, dimension="stage" if by_stage else "user",
             period_days=max(1, min(days or 7, _MAX_REPORT_DAYS)))
         return ToolAnswer(OK, answer.text, (*evidence, f"dim={dimension}"))
 

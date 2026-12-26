@@ -61,7 +61,10 @@ An answer carries its **status**:
 3. **`caller_id` comes from your session.** `user_id` and `person` are arguments a model writes.
 4. **Every figure names its window.** The reports about one person that are not a cut add up their whole
    history, and say so beside the window that was asked for.
-5. **The lines add up.** A report of many lines is cut at 31, and says how many more there are and what
+5. **A report about a person is about that person.** The summary and the breakdown by stage of somebody who
+   sees everybody are the company's: with a person named they are `REFUSED`, and never the company's total.
+   `dimension="user"`, or a `granularity`, answers for one person.
+6. **The lines add up.** A report of many lines is cut at 31, and says how many more there are and what
    they cost.
 
 `CostReports` names every way to be less strict:

@@ -66,6 +66,9 @@ _NO_IDENTITY = ("This turn carries no identified staff member, so there is nobod
 _OWN_COSTS_ONLY = ("You can only see your own AI costs — another person's consumption is not "
                    "something this assistant discloses. Ask without naming anybody to see "
                    "your own.")
+# The summary and the breakdown by stage of somebody who sees everybody: no person narrows them.
+_COMPANY_ONLY = ("Not available: that report is the whole company's. For one person, ask for the dimension "
+                 "'user', or for a granularity.")
 _NO_LEDGER = "Fine-grained token ledger (UsageEventStore) is not configured."
 _NO_ROOMS = "Not available: groups are not readable here."
 _ROOMS_UNREAD = "Not available: the registered groups could not be read."
@@ -216,7 +219,10 @@ class CostReports:
                      group_said: str = "") -> ReportAnswer:
         """A report in text. With a ``granularity`` it is the window cut that way, and the answer has its
         figures too (:meth:`figures`); without one, ``dimension`` picks the breakdown by stage
-        (``stage``), one person's profile or the largest spenders (``user``), or the summary."""
+        (``stage``), one person's profile or the largest spenders (``user``), or the summary.
+
+        A report asked for about a person is about that person, or is refused: to who sees everybody the
+        summary and the breakdown by stage are the company's, and a person named in them is a refusal."""
         if granularity and str(granularity).strip():
             return await self.figures(
                 tenant_id=tenant_id, role=role, caller_id=caller_id, granularity=granularity,
@@ -227,10 +233,12 @@ class CostReports:
             if isinstance(scope, ReportAnswer):
                 return scope
             asked = str(dimension).lower()
-            if asked in _BY_STAGE:
-                return await self._by_stage(scope, period_days)
             if asked in _BY_PERSON:
                 return await self._by_person(scope, period_days)
+            if scope.everyone and scope.identity_id is not None:
+                return refused(_COMPANY_ONLY)
+            if asked in _BY_STAGE:
+                return await self._by_stage(scope, period_days)
             return await self._summary(scope, period_days)
         except _NoLedger:
             return unread(_NO_LEDGER)

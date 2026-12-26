@@ -172,6 +172,25 @@ async def test_who_sees_everybody_narrows_to_one_person(reports):
         assert (data["scope"], data["whose"], data["total"]["tokens"]) == ("contact", "contact 'Ivo Lemos'", 400)
 
 
+@pytest.mark.parametrize("named", [{"user_id": "ivo"}, {"person": "Ivo Lemos"}], ids=["id", "name"])
+@pytest.mark.parametrize("dimension", ["summary", "stage", "persona", "Layer", "", "no such report"])
+async def test_a_report_of_the_company_is_not_the_answer_about_a_person(reports, named, dimension):
+    answer = await reports.report(**OWNER, **named, dimension=dimension)
+    assert (answer.status, answer.data) == (REFUSED, None)
+    assert answer.text == ("Not available: that report is the whole company's. For one person, ask for the "
+                           "dimension 'user', or for a granularity.")
+    about = [await reports.report(**OWNER, **named, **asked)
+             for asked in ({"dimension": "user"}, {"granularity": "day"})]
+    assert "- Total Tokens: 400" in about[0].text and "**Total**: 400" in about[1].text
+
+
+async def test_ones_own_summary_and_stages_may_name_oneself(reports):
+    for dimension, own in (("summary", "Tokens**: 150"), ("stage", "**ego**: 100")):
+        for named in ({"user_id": "rosa"}, {"person": "Rosa Prado"}):
+            answer = await reports.report(**CLERK, **named, dimension=dimension)
+            assert answer.measured and own in answer.text
+
+
 async def test_a_name_nobody_has_is_not_the_whole_company(reports):
     for name in ("Rosa", "rosa prado"):
         for cut in ("", "day"):
