@@ -8,6 +8,11 @@ CODE from a closed list and the name of the field; a failed write carries the CL
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from cogno_meter.ledger.events import UsageEvent
+
 #: Every reason the ledger refuses for, and the sentence it is raised with.
 REFUSALS: "dict[str, str]" = {
     "not_a_number": "it is not a number",
@@ -57,20 +62,24 @@ class LedgerWriteError(RuntimeError):
     * ``totals_written`` — the ``(company, period)`` totals that HAD advanced before it. Empty
       means neither ledger holds this usage, and the whole call may be repeated. Not empty means
       they already count it: repeating the call would count it twice;
-    * ``rows_missing`` — how many fine rows were not written;
+    * ``rows`` — the fine rows that were not written, priced and stamped, so that they can be kept
+      and written later (:meth:`Meter.record_unbilled_events` when the totals already count them).
+      They name people: they are not in the message, and do not belong in a log;
+    * ``rows_missing`` — how many they are;
     * ``error_class`` — the class of the store's own error. Its text is not here.
 
     Whether the write that raised was undone is the store's promise and not something this can
     know: one that commits and then loses the connection raises too."""
 
     def __init__(self, *, failed: str, totals_written: "tuple[tuple[str, str], ...]",
-                 rows_missing: int, error_class: str) -> None:
+                 rows: "tuple[UsageEvent, ...]", error_class: str) -> None:
         super().__init__(
             f"the {failed} write failed ({error_class}): {len(totals_written)} period total(s) had "
-            f"already advanced and {rows_missing} fine row(s) were not written")
+            f"already advanced and {len(rows)} fine row(s) were not written")
         self.failed = failed
         self.totals_written = totals_written
-        self.rows_missing = rows_missing
+        self.rows = rows
+        self.rows_missing = len(rows)
         self.error_class = error_class
 
     @property

@@ -11,8 +11,10 @@ Three things it promises about money:
 * usage is written for the company that was PASSED, and a row that names another one is refused
   before anything is written;
 * the totals advance by exactly what the fine rows carry;
-* a write that failed raises (:class:`~cogno_meter.ledger.errors.LedgerWriteError`), and says which
-  of the two ledgers already holds the usage.
+* a write that failed raises (:class:`~cogno_meter.ledger.errors.LedgerWriteError`), says which of
+  the two ledgers already holds the usage, and hands back the rows that were not written;
+* a daily ceiling that asks the METER never takes such a row for zero: for a day the answer is
+  ``None``, which is "not measured", until the row is written.
 """
 
 from __future__ import annotations
@@ -21,7 +23,8 @@ import asyncio
 import logging
 import math
 import re
-from dataclasses import dataclass, field
+import time
+from dataclasses import astuple, dataclass, field, replace
 from datetime import datetime, timezone
 from decimal import Decimal
 from functools import partial
@@ -55,7 +58,7 @@ from cogno_meter.ledger.events import (
 from cogno_meter.ledger.periods import current_period
 from cogno_meter.ledger.rules import LedgerRules
 from cogno_meter.ledger.skills import turn_skill_key
-from cogno_meter.ledger.stores import UsageEventStore, UsageStore
+from cogno_meter.ledger.stores import DAY_S, UsageEventStore, UsageStore
 from cogno_meter.pricing import PriceBook
 from cogno_meter.types import Bill, Plan
 
@@ -152,6 +155,46 @@ class _Total:
     brl: float = 0.0
 
 
+class _Unwritten:
+    """The fine rows of the last day that a store did not take, by this process's own account."""
+
+    def __init__(self, clock: "Callable[[], float]") -> None:
+        self._clock = clock
+        self._rows: "dict[tuple, list[UsageEvent]]" = {}
+
+    @staticmethod
+    def _usage(row: UsageEvent) -> tuple:
+        """What was spent, by whom and on what. Not when it was written, nor the rate of that day."""
+        return astuple(replace(row, created_at=0.0, fx_usd_brl=0.0))
+
+    def keep(self, rows: "Sequence[UsageEvent]") -> "tuple[UsageEvent, ...]":
+        now = self._clock()
+        kept = tuple(replace(e, created_at=e.created_at or now) for e in rows)
+        self._forget(now - DAY_S)
+        for e in kept:
+            self._rows.setdefault(self._usage(e), []).append(e)
+        return kept
+
+    def written(self, rows: "Sequence[UsageEvent]") -> None:
+        for e in rows if self._rows else ():
+            usage = self._usage(e)
+            same = self._rows.get(usage)
+            if same:
+                same.pop()
+                if not same:
+                    del self._rows[usage]
+
+    def any(self, counts: "Callable[[UsageEvent], bool]") -> bool:
+        self._forget(self._clock() - DAY_S)
+        return any(counts(e) for same in self._rows.values() for e in same)
+
+    def _forget(self, before: float) -> None:
+        if self._rows:
+            held = {usage: [e for e in same if e.created_at >= before]
+                    for usage, same in self._rows.items()}
+            self._rows = {usage: same for usage, same in held.items() if same}
+
+
 class Meter:
     """Records usage, and computes the bill from what was recorded.
 
@@ -163,6 +206,9 @@ class Meter:
 
     ``platform_stages`` names the calls whose cost the PLATFORM absorbs: they stay out of the
     company's totals, and their fine rows are filed under ``platform_tenant``.
+
+    A daily ceiling reads :meth:`daily_spend_brl` and :meth:`daily_tokens` HERE and not in the store,
+    which cannot know of a row it did not take. ``clock`` (epoch seconds) says what a day is.
 
     ``raw_store_errors=True`` lets a store's own exception through instead of a
     :class:`LedgerWriteError`. Unsafe: its text may carry an address or a credential, and nothing
@@ -188,6 +234,7 @@ class Meter:
         hard_limit: bool = False,
         no_allowance_is_unlimited: bool = False,
         raw_store_errors: bool = False,
+        clock: "Callable[[], float]" = time.time,
     ) -> None:
         check_positive(fallback_rate, "fallback_rate", most=MAX_RATE)
         for value, name in ((hard_limit, "hard_limit"), (raw_store_errors, "raw_store_errors"),
@@ -217,6 +264,7 @@ class Meter:
         self._no_allowance_is_unlimited = no_allowance_is_unlimited
         self._raw_store_errors = raw_store_errors
         self._checked = rules.unchecked is not True
+        self._unwritten = _Unwritten(clock)
 
     # ── the allowance ─────────────────────────────────────────────────────────────────────
     async def allow(self, scope: str) -> bool:
@@ -391,6 +439,7 @@ class Meter:
             done.append((scope, period))
         if rows and fine is not None:
             await self._attempt("rows", done, rows, partial(fine.record_many, rows))
+            self._unwritten.written(rows)
         return LedgerWrite(totals=tuple(done), rows=len(rows))
 
     async def _attempt(self, what: str, done: "Sequence[tuple[str, str]]",
@@ -399,17 +448,19 @@ class Meter:
             await write()
             return
         except asyncio.CancelledError:
+            self._unwritten.keep(rows)
             logger.warning("event=ledger_write_interrupted failed=%s totals_written=%d "
                            "rows_missing=%d", what, len(done), len(rows))
             raise
         except Exception as exc:                       # noqa: BLE001 — re-raised below, by class
+            lost = self._unwritten.keep(rows)
             if self._raw_store_errors:
                 raise
             error_class = type(exc).__name__
         logger.warning("event=ledger_write_failed failed=%s totals_written=%d rows_missing=%d "
                        "error=%s", what, len(done), len(rows), error_class)
         # Out of the handler, so the store's exception is not chained to this one.
-        raise LedgerWriteError(failed=what, totals_written=tuple(done), rows_missing=len(rows),
+        raise LedgerWriteError(failed=what, totals_written=tuple(done), rows=lost,
                                error_class=error_class)
 
     # ── labels: they never cost a row ─────────────────────────────────────────────────────
@@ -492,6 +543,35 @@ class Meter:
         if self._events is None:
             return []
         return await self._events.by_stage(tenant_id, period=period)
+
+    async def daily_spend_brl(self, *, tenant_id: str,
+                              identity_id: Optional[str] = None) -> "Optional[float]":
+        """What the last day cost (:meth:`UsageEventStore.daily_spend_brl`), or ``None`` when that is
+        not known: there is no fine ledger, or a row that would count was not written.
+
+        ``None`` is not zero, and a ceiling has to refuse on it: with a store that takes no rows, zero
+        is what an endless spend reads as. Writing the row again (:attr:`LedgerWriteError.rows`) makes
+        the day known, and so does its end. A row is only known to be missing by the process that
+        failed to write it, and until it stops."""
+        return await self._of_the_day("daily_spend_brl", "provider_cost_usd", tenant_id, identity_id)
+
+    async def daily_tokens(self, *, tenant_id: str,
+                           identity_id: Optional[str] = None) -> "Optional[int]":
+        """:meth:`daily_spend_brl` in tokens."""
+        return await self._of_the_day("daily_tokens", "total_tokens", tenant_id, identity_id)
+
+    async def _of_the_day(self, read: str, column: str, tenant_id: str,
+                          identity_id: Optional[str]) -> Any:
+        check_company(tenant_id)
+
+        def counts(e: UsageEvent) -> bool:
+            return (e.tenant_id == tenant_id and identity_id in (None, e.identity_id)
+                    and getattr(e, column) > 0 and e.stage not in self._rules.stages.maintenance)
+        if self._events is None or self._unwritten.any(counts):
+            return None
+        found = await getattr(self._events, read)(tenant_id=tenant_id, identity_id=identity_id)
+        # Asked again: a write may have failed while the store was being read.
+        return None if self._unwritten.any(counts) else found
 
     async def origin_tokens(self, tenant_id: str, *, period: Optional[str] = None,
                             since: Optional[float] = None) -> "Optional[dict[Optional[str], int]]":

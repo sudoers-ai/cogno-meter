@@ -59,7 +59,7 @@ the first half is `identity`, which carries what the caller's own `digest` retur
 
 | Event | Fields | Meaning |
 | --- | --- | --- |
-| `ledger_write_failed` | `failed`, `totals_written`, `rows_missing`, `error` | a store refused a write; `LedgerWriteError` follows with the same facts |
+| `ledger_write_failed` | `failed`, `totals_written`, `rows_missing`, `error` | a store refused a write; `LedgerWriteError` follows with the same facts, and the rows |
 | `ledger_write_interrupted` | `failed`, `totals_written`, `rows_missing` | the task was cancelled in the middle of a write; the cancellation goes on |
 | `ledger_labels_unread` | `error` | a hook that labels a row (persona, skills, whose key) failed; the row is written without that label |
 | `ledger_rate_unavailable` | `error` | the exchange rate could not be read; the row carries none |

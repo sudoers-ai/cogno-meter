@@ -19,7 +19,7 @@ from cogno_meter.ledger import (
     previous_period,
     strict_zone,
 )
-from cogno_meter.ledger import checks
+from cogno_meter.ledger import UsageEvent, checks
 
 HUGE = 10 ** 5000                       # an int of thousands of digits: float() of it overflows
 
@@ -126,12 +126,14 @@ def test_a_refusal_never_repeats_the_value():
 
 
 def test_a_failed_write_says_what_is_already_written_and_names_no_company():
-    err = LedgerWriteError(failed="rows", totals_written=(("florist-two", "2031-05"),),
-                           rows_missing=4, error_class="TimeoutError")
+    lost = (UsageEvent("florist-two", "2031-05", "answer", "m1", "llm", 1, 2, 3),) * 4
+    err = LedgerWriteError(failed="rows", totals_written=(("florist-two", "2031-05"),), rows=lost,
+                           error_class="TimeoutError")
     assert not err.nothing_written
+    assert (err.rows, err.rows_missing) == (lost, 4)
     assert str(err) == ("the rows write failed (TimeoutError): 1 period total(s) had already "
                         "advanced and 4 fine row(s) were not written")
-    assert LedgerWriteError(failed="totals", totals_written=(), rows_missing=0,
+    assert LedgerWriteError(failed="totals", totals_written=(), rows=(),
                             error_class="OSError").nothing_written
 
 

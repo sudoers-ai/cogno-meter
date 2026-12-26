@@ -22,6 +22,7 @@ from cogno_meter.ledger import (
     LedgerWrite,
     LedgerWriteError,
     Meter,
+    StageRules,
     TurnFacts,
     TurnUsage,
     UsageEvent,
@@ -573,6 +574,123 @@ async def test_a_batch_that_stops_half_way_says_how_far_it_got():
         "totals", ((US, MONTH),), 3)
     assert (await books.total())[0] == 1_000_000 and (await books.total(THEM))[0] == 0
     assert books.fine._events == []
+
+
+async def test_the_rows_that_were_not_written_come_back():
+    books = Books(events=Fine(RULES), fx=Rate(6.0), clock=lambda: NOW)
+    with pytest.raises(LedgerWriteError) as caught:
+        await books.meter.record_turn(US, turn(call(), call(stage="plan")), identity_id="rosa",
+                                      session_id="s1")
+    lost = caught.value.rows
+    assert [(e.stage, e.identity_id, e.provider_cost_usd, e.fx_usd_brl, e.created_at) for e in lost] == [
+        ("answer", "rosa", 1.0, 6.0, NOW), ("plan", "rosa", 1.0, 6.0, NOW)]
+    assert "rosa" not in f"{caught.value}{caught.value!r}"
+    # The totals count them already, so only the fine ledger is still owed them.
+    books.fine.__class__ = InMemoryUsageEventStore
+    await books.meter.record_unbilled_events(lost, tenant_id=US)
+    assert len(await books.rows()) == 2 and (await books.total())[0] == 2_000_000
+
+
+async def served(meter, *, ceiling, turns=100):
+    """How much is spent by turns that each ask the day's ceiling first, as the gate does."""
+    spent = 0.0
+    for _ in range(turns):
+        today = await meter.daily_spend_brl(tenant_id=US)
+        if today is None or today >= ceiling:
+            break
+        spent += 2.5
+        try:
+            await meter.record_turn(US, turn(call(tokens_in=500_000)), identity_id="rosa")
+        except (LedgerWriteError, ConnectionError):    # the turn was answered already
+            pass
+    return spent
+
+
+@pytest.mark.parametrize("raw", [False, True], ids=["told", "raw"])
+async def test_a_ceiling_never_reads_a_row_that_was_not_written_as_zero(raw):
+    """A ceiling of 10.00 a day, turns of 2.50, and a fine ledger that takes no row."""
+    options = dict(fx=Rate(5.0), clock=lambda: NOW, raw_store_errors=raw)
+    assert await served(Books(**options).meter, ceiling=10.0) == 10.0       # the ledger works
+    down = Books(events=Fine(RULES), **options)
+    assert await down.fine.daily_spend_brl(tenant_id=US) == 0.0
+    assert await served(down.meter, ceiling=10.0) == 2.5
+    assert await down.meter.daily_tokens(tenant_id=US) is None
+    assert await down.meter.daily_spend_brl(tenant_id=THEM) == 0.0         # nobody else is stopped
+
+
+async def test_a_day_is_known_again_when_the_row_is_written_or_the_day_is_over():
+    now = [NOW]
+    books = Books(events=Fine(RULES), clock=lambda: now[0])
+
+    async def lose(*rows, **more):
+        with pytest.raises(LedgerWriteError) as caught:
+            await books.meter.record_events(rows, tenant_id=US, **more)
+        return caught.value.rows
+
+    async def known(**who):
+        return [await read(tenant_id=US, **who) is not None
+                for read in (books.meter.daily_spend_brl, books.meter.daily_tokens)]
+    lost = await lose(row(identity_id="rosa"), row(identity_id="rosa"))
+    assert (await known(), await known(identity_id="rosa")) == ([False] * 2, [False] * 2)
+    assert await known(identity_id="hugo") == [True] * 2                   # not his
+    books.fine.__class__ = InMemoryUsageEventStore
+    await books.meter.record_unbilled_events(lost[:1], tenant_id=US)
+    assert await known() == [False] * 2                                    # there were two alike
+    await books.meter.record_unbilled_events(lost[1:], tenant_id=US)
+    assert await books.meter.daily_spend_brl(tenant_id=US) == 8.0
+    books.fine.__class__ = Fine
+    await lose(row())
+    now[0] += 86_400.0
+    assert await known() == [False] * 2                                    # the window is inclusive
+    now[0] += 0.5
+    assert await known() == [True] * 2
+
+
+async def test_a_missing_row_that_no_ceiling_counts_leaves_the_day_known():
+    rules = LedgerRules(unstamped_rate=4.0, stages=StageRules(maintenance={"upkeep"}),
+                        free_modalities={"none"})
+    books = Books(rules=rules, events=Fine(rules))
+    for free in (row(stage="upkeep"), row(modality="message", tokens_in=0, total_tokens=0)):
+        with pytest.raises(LedgerWriteError):
+            await books.meter.record_events([free], tenant_id=US)
+        assert await books.meter.daily_spend_brl(tenant_id=US) == 0.0
+    with pytest.raises(LedgerWriteError):
+        await books.meter.record_events([row(modality="none")], tenant_id=US)
+    assert await books.meter.daily_spend_brl(tenant_id=US) == 0.0          # it cost nothing
+    assert await books.meter.daily_tokens(tenant_id=US) is None            # and it used tokens
+
+
+async def test_every_way_a_write_can_be_lost_leaves_the_day_unknown():
+    cancelled = Fine(RULES)
+    cancelled.error = asyncio.CancelledError()
+    for books, error in ((Books(events=cancelled), asyncio.CancelledError),
+                         (Books(totals=Totals(1)), LedgerWriteError)):
+        with pytest.raises(error):
+            await books.meter.record_turn(US, turn())
+        assert await books.meter.daily_spend_brl(tenant_id=US) is None
+    # Neither ledger holds the last one: the whole call may be repeated, and then the day is known.
+    await books.meter.record_turn(US, turn())
+    assert await books.meter.daily_spend_brl(tenant_id=US) == 4.0
+
+
+async def test_a_write_that_fails_while_the_day_is_read_is_not_missed():
+    class Slow(Fine):
+        async def daily_spend_brl(self, **who):
+            found = await super().daily_spend_brl(**who)
+            with pytest.raises(LedgerWriteError):
+                await meter.record_turn(US, turn())
+            return found
+    meter = Books(events=Slow(RULES)).meter
+    assert await meter.daily_spend_brl(tenant_id=US) is None
+
+
+async def test_the_day_of_a_meter_that_keeps_no_rows_is_not_known():
+    for rules in (RULES, AS_GIVEN):
+        meter = Books(fine=False, rules=rules).meter
+        await meter.record_turn(US, turn())
+        assert await meter.daily_spend_brl(tenant_id=US) is None
+        assert await meter.daily_tokens(tenant_id=US) is None
+        assert await arefused(meter.daily_spend_brl(tenant_id="")) == ("company_missing", "tenant_id")
 
 
 async def test_a_turn_that_spent_nothing_writes_no_rows():
