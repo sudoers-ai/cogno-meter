@@ -7,7 +7,7 @@ from dataclasses import FrozenInstanceError, fields
 from types import SimpleNamespace
 
 import pytest
-from growth import assert_linear
+from growth import assert_linear, steps
 from reports_world import BAKERY, FLORIST, HOUR, NOW
 
 from cogno_meter.reports import (REFUSED, UNREAD, ClosedView, OpenView, TrailReports, matches_action,
@@ -335,8 +335,10 @@ async def test_a_row_with_no_detail_has_none():
     ('password="a\\"b" and more', 'password="***REDACTED***" and more'),
     ("aws_secret_access_key = x", "aws_secret_access_key = ***REDACTED***"),
     ("sent Bearer abc.def-123 ok", "sent Bearer ***REDACTED*** ok"),
-    ("a bearer  token=zq7-Xk9 x", "a bearer  token=***REDACTED***"),
+    ("a bearer  token=zq7-Xk9 x", "a bearer ***REDACTED***"),
     ("the bearer of bad news", "the bearer of bad news"), ("bearer abcdefgh", "bearer abcdefgh"),
+    ('{"jwt": "a", "token": "Bearer zq7-Xk9mPl2Q", "n": 1}', '{"jwt": "***REDACTED***", "token": "***REDACTED***", "n": 1}'),
+    ("://u:zq7@h", "://u:***REDACTED***@h"),
     ("a password was changed", "a password was changed"), ("", ""), (None, "")])
 def test_what_is_masked(text, masked):
     assert redact_secrets(text) == masked
@@ -389,15 +391,25 @@ def test_a_bearer_token_on_the_next_line_is_masked_with_its_key(key, fold):
     assert redact_secrets(f"{key}: Bearer{fold}zq7-Xk9mPl2Q\nHost: a.example") == f"{key}: ***REDACTED***\nHost: a.example"
 
 
-@pytest.mark.parametrize("value", ["5", "-1.50", "2e9", "null", "true", "False", "None"])
-def test_a_value_that_is_no_text_does_not_take_the_rest_of_the_line(value):
-    for before, after in ((f'{{"token": {value}, "user": "rosa"}}', '{"token": ***REDACTED***, "user": "rosa"}'),
-                          (f"{{'n': 1, 'token':{value}}} ok", "{'n': 1, 'token':***REDACTED***} ok"),
-                          (f'[{{\\"token\\": {value} }}] ok', '[{\\"token\\": ***REDACTED*** }] ok')):
-        assert redact_secrets(before) == after
-    for unclear in (f'"token": {value} and more', f'"token": {value}, and more', f"token: {value}, 'x': 1",
-                    f'"token": {value}x, "user": "rosa"'):
-        assert redact_secrets(unclear).split(":", 1)[1] == " ***REDACTED***"
+@pytest.mark.parametrize("value", ["5", "-1.50", "null", "true"])
+def test_a_value_with_no_quotes_takes_the_rest_of_its_line(value):
+    assert redact_secrets(f'{{"token": {value}, "user": "rosa"}}\nnext') == '{"token": ***REDACTED***\nnext'
+    assert redact_secrets(f'[{{\\"token\\": {value} }}] ok') == '[{\\"token\\": ***REDACTED***'
+
+
+@pytest.mark.parametrize("text, masked", [
+    ('token="a\rzq7\\" b', 'token="***REDACTED***'), ("token=a\rzq7\r\nnext\r", "token=***REDACTED***\r\nnext\r"),
+    ("senha: a token=\nzq7", "senha: ***REDACTED***\n***REDACTED***"),
+    ("secret='a' : password=\nzq7", "secret='***REDACTED***\n***REDACTED***"),
+    ('\\"token\\": \\"a password=b\\" zq7', '\\"token\\": \\"***REDACTED***'),
+    ("senha='a token=b' zq7", "senha='***REDACTED***"), ("bearer senha=12", "bearer ***REDACTED***"),
+    ("bearer xx-bearer 12345678", "bearer ***REDACTED***"),
+    ('"token": 5, "note": "zq7"}', '"token": ***REDACTED***')],
+    ids=["a carriage return in an open value", "a carriage return in a bare value", "a key at the end of a value",
+         "a key at the end of an unclear value", "a key in a value of JSON inside JSON", "a key in a quoted value",
+         "a token that ends in a key", "a token that ends in the word", "a number and what follows it"])
+def test_what_one_key_hides_keeps_no_other_from_being_found(text, masked):
+    assert redact_secrets(text) == masked
 
 
 @pytest.mark.parametrize("password", ["zq7-Xk9", "a@b", "a:b", "a/b", "a/b@c", "p%40", 'q"q', "q'q", "***"])
@@ -445,6 +457,10 @@ HOSTILE = {
     "a key and backslashes": filled("token", "\\"), "backslashes before a value": filled("token=", "\\"),
     "escaped keys": filled("", '\\"token\\": \\"a\\", '), "escaped and never closed": filled('\\"token\\": \\"', "\\\\\\\\\""),
     "every depth, never closed": filled("", "".join(f'{s}"token{s}": {s}"a\r' for s in ("", "\\", "\\" * 3, "\\" * 7))),
+    "keys in a value": filled('token="', "token=a "), "keys in values": filled("", "senha='a token=b' "),
+    "keys that open in both quotes": filled("", "token='a senha=\""), "keys and carriage returns": filled("", "token=a\r"),
+    "keys and no end of a quote": filled("token='", 'senha=\\"'), "a bearer after each key": filled("", "token: bearer\n1234567-"),
+    "a token of bearers": filled("bearer ", "1-bearer"), "bearers in a chain": filled("", "bearer 1-"),
     "digits": filled('"token": ', "1"), "digits and spaces": filled('"token": 1', " "),
     "numbers": filled("", '"token": 1, '), "numbers and line breaks": filled("", '"token": 1\n\n\n\n'),
     "fractions": filled('"token": ', "1.1e"), "addresses": filled("", "x://a:b@c "), "one address": filled("x://a:", "b"),
@@ -455,6 +471,22 @@ HOSTILE = {
 @pytest.mark.parametrize("text_of", HOSTILE.values(), ids=HOSTILE)
 def test_the_mask_costs_in_proportion_to_the_text(text_of):
     assert_linear(redact_secrets, text_of)
+
+
+@pytest.mark.parametrize("text_of", HOSTILE.values(), ids=HOSTILE)
+def test_twice_the_text_is_twice_the_steps(text_of):
+    """Counted, so that it is the same on every machine."""
+    counts = [steps(redact_secrets, text_of(size)) for size in (2_048, 4_096, 8_192, 16_384)]
+    assert all(after <= 2.1 * before for before, after in zip(counts, counts[1:])), counts
+
+
+def test_a_walk_inside_a_walk_is_more_than_twice_the_steps():
+    def work(text):
+        for at in range(len(text)):
+            for ch in text[at:]:
+                ch.isalpha()
+
+    assert steps(work, "a" * 200) > 3.5 * steps(work, "a" * 100)
 
 
 @pytest.mark.parametrize("pattern, text_of", [(r'"(?:\\.|[^"])*"', filled('"', "\\")), (r"a*b", filled("", "a"))],

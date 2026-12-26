@@ -122,6 +122,7 @@ many rows it read. A store may cut a page short: only an empty page is the end o
 
 `redact_secrets` masks what a key introduces (`password=…`, `API Key: …`, `"token": "…"`), in JSON and in JSON
 written inside JSON, the password of an address (`postgresql://user:…@host`), a bearer token and a PEM block.
-A value with no clear end is masked to the end of its line; a number under a quoted key has one, and what
-comes after it stays. Its cost is in proportion to the length of the text. It is a net, and not a promise: a
-secret that nothing introduces is not recognised, so `detail_of` is still where it has to be left out.
+A value goes to the end of its line, unless a quote opens it and the same quote closes it: a number under a
+quoted key takes what comes after it too. A key inside a value has a value of its own. The cost is in
+proportion to the length of the text. It is a net, and not a promise: a secret that nothing introduces is not
+recognised, so `detail_of` is still where it has to be left out.

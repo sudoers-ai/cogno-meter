@@ -1,6 +1,7 @@
 """How the cost of a text grows with its length. No number of seconds is written down: a cost is compared
 with that of a shorter text, on the same machine, a moment before."""
 
+import sys
 import time
 
 #: From 8 characters to 16,384, each twice the one before.
@@ -18,6 +19,24 @@ def cost(work, text):
         work(text)
         spent.append(time.process_time_ns() - start)
     return max(1, min(spent))
+
+
+def steps(work, text):
+    """How many functions ``work(text)`` calls, those written in C among them. It sees a walk that starts again
+    at every key, and not the time inside one search of a pattern: :func:`assert_linear` is for that."""
+    calls = 0
+
+    def seen(frame, event, arg):
+        nonlocal calls
+        calls += event in ("call", "c_call")
+
+    before = sys.getprofile()
+    sys.setprofile(seen)
+    try:
+        work(text)
+    finally:
+        sys.setprofile(before)
+    return calls
 
 
 def assert_linear(work, text_of):
