@@ -72,6 +72,7 @@ It is a gate, not a reservation: turns authorized at the same instant read the s
 biller = OverageBiller(
     meter, subscriptions, gateway, terms_of=terms_of_period, customer_of=customer_of,
     closed_period=last_closed_period, exempt=platform_tenants, currency="eur",
+    charge_of=find_charge,             # the item id of a charge already made, or None
     charge=True)                       # omitted: a rehearsal, nothing is charged or claimed
 result = await biller.bill_all(tenant_ids)
 ```
@@ -92,12 +93,18 @@ taken before the provider is called, and it is given back only when nothing was 
 | Raised `ChargeRejected` (the provider answered that it created nothing) | given back | failed, tried again next run |
 | Raised a conflict on the idempotency key | kept | nothing charged now: this period was charged before |
 | Raised anything else (timeout, lost connection) | **kept** | `OverageUnsettled`, listed under `unsettled` |
+| Rejected it, and the claim could not be given back | **kept** | the same |
+| Nothing: the claim was held already and `charge_of` knows no charge | **kept** | the same, on every run |
 
-The last row is money that may or may not have been charged. Look the item up at the provider by
+The last three rows are money that may or may not have been charged. Look the item up at the provider by
 `overage_key(tenant_id, period)`; if it is not there, release the claim in your store and the next
 run charges it. `release_on_unknown_outcome=True` releases it by itself: a provider keeps an
-idempotency key for a limited time, so a later run can then charge the customer a second time. A
-process killed between the claim and the answer also leaves the claim, with no `unsettled` entry.
+idempotency key for a limited time, so a later run can then charge the customer a second time.
+
+A process killed between the claim and the answer leaves a claim too. The next run finds it held and
+asks `charge_of(tenant_id, period)`, from your audit or from the provider: an item id means it was
+billed. While another run is still sending, the answer is `None` as well, so look before you release.
+`claim_proves_charge=True` does without the question, and a period lost that way is never collected.
 
 * A `0` in the contract is a zero: a price of zero is never charged, and an allowance of zero is no
   monthly quota, so there is nothing to be over. `zero_terms_mean_plan=True` reads it as "not stated".

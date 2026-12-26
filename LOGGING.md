@@ -105,7 +105,8 @@ compares this table with the code, both ways.
 | `overage_already_billed` | INFO | The claim was taken before. |
 | `overage_billed` | INFO | An invoice item was created. |
 | `overage_charge_failed` | ERROR | A charge failed and the period was given back. |
-| `overage_unsettled` | ERROR | A charge has an unknown outcome. The claim stays until somebody looks it up. |
+| `overage_unsettled` | ERROR | A charge has an unknown outcome, or its claim could not be given back. The claim stays until somebody looks it up. |
+| `overage_claim_without_charge` | ERROR | The claim was taken before and no charge is known for it: the run that took it died. |
 | `overage_idempotency_conflict` | ERROR | The provider holds this key with other parameters. |
 | `overage_tenant_failed` | WARNING | One tenant failed; the run went on. |
 | `overage_audit_failed` | WARNING | The audit sink raised after a charge. |

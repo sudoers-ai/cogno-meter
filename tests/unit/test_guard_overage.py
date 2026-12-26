@@ -275,6 +275,11 @@ class World:
             raise asyncio.CancelledError()
         return item
 
+    async def charge_of(self, tenant_id, period):
+        """What the provider's own list of items says."""
+        return next((f"item-{i}" for i, (key, _amount) in enumerate(self.items)
+                     if key == overage_key(tenant_id, period)), None)
+
     async def audit(self, *row):
         self.audits.append(row)
 
@@ -291,6 +296,8 @@ def biller(world, sub=None, **kw):
     store = sub if hasattr(sub, "get") else Store(subscription() if sub is None else sub)
     args = dict(customer_of=lambda s: s.customer, closed_period=lambda: "2031-04", exempt=(),
                 currency="eur", charge=True, audit=world.audit)
+    if kw.get("claim_proves_charge") is not True:
+        args["charge_of"] = world.charge_of
     if kw.get("charge_at_current_terms") is True:
         args["plan_of"] = lambda s: CATALOGUE.get(s.plan_id)
     elif "terms_of" not in kw:
@@ -310,7 +317,8 @@ async def test_the_last_closed_period_is_charged_once():
         "period": "2031-04", "tokens": 2_000_000, "amount": 4.48, "tenant_tokens": 1_000_000,
         "full_tokens": 1_000_000, "fraction": 0.5})]
     again = await biller(world).settle("acme")
-    assert again == OverageOutcome("acme", "2031-04", OverageStatus.ALREADY_BILLED, tokens=2_000_000)
+    assert again == OverageOutcome("acme", "2031-04", OverageStatus.ALREADY_BILLED, tokens=2_000_000,
+                                   item_id="item-0")
     assert len(world.items) == 1 and await biller(world).bill_tenant("acme") == 0.0
 
 
@@ -466,7 +474,7 @@ async def test_nobody_to_bill():
     world = World()
     none = OverageBiller(world, None, world, terms_of=unchanged(Store(None)),
                          customer_of=lambda s: "x", closed_period=lambda: "2031-04", exempt=(),
-                         currency="eur", charge=True)
+                         currency="eur", charge=True, charge_of=world.charge_of)
     assert (await none.settle("acme")).status is OverageStatus.NO_SUBSCRIPTION
 
 
@@ -577,7 +585,10 @@ async def test_only_a_claim_that_is_true_goes_on(claim):
     async def claim_overage(tenant_id, period):
         return claim
     world.claim_overage = claim_overage
-    assert (await biller(world).settle("acme")).status is OverageStatus.ALREADY_BILLED
+    with pytest.raises(OverageUnsettled):
+        await biller(world).settle("acme")
+    taken = await biller(world, claim_proves_charge=True).settle("acme")
+    assert (taken.status, taken.item_id) == (OverageStatus.ALREADY_BILLED, "")
     assert world.sent == []
 
 
@@ -603,8 +614,67 @@ async def test_an_unknown_outcome_keeps_the_claim_and_is_never_sent_again(what, 
     assert "acme" not in str(caught.value) and caught.value.__suppress_context__
     assert "event=overage_unsettled tenant=acme" in caplog.text and "acct-9" not in caplog.text
     assert world.claimed == {("acme", "2031-04")} and world.audits == []
-    assert (await biller(world).settle("acme")).status is OverageStatus.ALREADY_BILLED
+    if items:                                          # the provider has it: that settles it
+        assert (await biller(world).settle("acme")).item_id == "item-0"
+    else:
+        with pytest.raises(OverageUnsettled):
+            await biller(world).settle("acme")
     assert len(world.items) == items and len(world.sent) == 1
+
+
+async def test_every_claim_held_with_no_charge_is_named_on_every_run():
+    """3,620 tenants, 479 of them claimed and never charged: 240 by a run that died before it sent
+    anything, 239 rejected by the provider while the store could not give the claim back."""
+    tenants = [f"t{i}" for i in range(3_620)]
+    died, stuck = set(tenants[::15][:240]), set(tenants[1::15][:239])
+    world = World()
+    world.claimed = {(t, "2031-04") for t in died}
+    create, release = world.create_invoice_item, world.release_overage
+
+    async def create_invoice_item(customer_id, *, idempotency_key, **kw):
+        if idempotency_key.split(":")[1] in stuck:
+            raise ChargeRejected()
+        return await create(customer_id, idempotency_key=idempotency_key, **kw)
+
+    async def release_overage(tenant_id, period):
+        raise ProviderTimeout("store")
+    world.create_invoice_item, world.release_overage = create_invoice_item, release_overage
+    first = await biller(world).bill_all(tenants)
+    assert (first["billed"], first["failed"]) == (3_141, 479)
+    assert set(first["unsettled"]) == died | stuck and len(first["unsettled"]) == 479
+    world.release_overage = release
+    second = await biller(world).bill_all(tenants)
+    assert (second["billed"], set(second["unsettled"])) == (0, died | stuck)
+    silent = await biller(world, claim_proves_charge=True).bill_all(tenants)
+    assert (silent["failed"], "unsettled" in silent) == (0, False)
+    assert len(world.items) == 3_141
+
+
+@pytest.mark.parametrize("known", [None, "", "  ", 7, ProviderTimeout("acct-9")],
+                         ids=["none", "empty", "blank", "number", "error"])
+async def test_only_an_item_id_proves_a_charge(known, caplog):
+    async def charge_of(tenant_id, period):
+        if isinstance(known, Exception):
+            raise known
+        return known
+    world = World()
+    world.claimed = {("acme", "2031-04")}
+    with pytest.raises(OverageUnsettled) as caught:
+        await biller(world, charge_of=charge_of).settle("acme")
+    assert "event=overage_claim_without_charge tenant=acme period=2031-04" in caplog.text
+    assert "acct-9" not in caplog.text + str(caught.value) and "acme" not in str(caught.value)
+    assert world.sent == [] and world.claimed == {("acme", "2031-04")}
+
+
+def test_a_biller_that_charges_can_tell_a_claim_from_a_charge():
+    world = World()
+    args = dict(terms_of=unchanged(Store(None)), customer_of=len, closed_period=str, exempt=(),
+                currency="eur")
+    for wrong in ({}, {"claim_proves_charge": 1},
+                  {"charge_of": world.charge_of, "claim_proves_charge": True}):
+        with pytest.raises(TypeError, match="charge_of"):
+            OverageBiller(world, None, world, **args, charge=True, **wrong)
+    OverageBiller(world, None, world, **args)                              # a rehearsal claims nothing
 
 
 async def test_the_option_that_releases_can_charge_twice():
@@ -752,4 +822,11 @@ async def test_one_period_is_charged_at_most_once_whatever_happens():
         assert {tuple(key.split(":")[1:]) for key in per_period} <= world.claimed
         assert len(world.audits) <= len(world.items)
         seen["items"] += len(world.items)
-    assert seen["items"] > 300 and seen["killed"] > 50
+        world.script.clear()
+        for period in ("2031-03", "2031-04"):
+            out = await biller(world).bill_all(tenants, period=period)
+            held = {t for t, p in world.claimed if p == period}
+            billed = {t for t in tenants if await world.charge_of(t, period)}
+            assert set(out.get("unsettled", ())) == held - billed
+            seen["unsettled"] += len(held - billed)
+    assert seen["unsettled"] > 50 and seen["items"] > 300 and seen["killed"] > 50

@@ -12,7 +12,8 @@ others run past it. This module charges what those used beyond it.
 A claim is given back only when the charge certainly did not happen: the gateway raised
 :class:`ChargeRejected`. Any other failure leaves the outcome UNKNOWN (the provider may have taken
 the item and the answer was lost), so the claim stays, :class:`OverageUnsettled` is raised, and a
-person or a lookup at the provider settles it. A provider remembers an idempotency key for a limited
+person or a lookup at the provider settles it. So does a claim found held by an earlier run when
+``charge_of`` knows no charge for it: that run died half way. A provider remembers an idempotency key for a limited
 time, so sending the same key again on a later run is not a safe retry. The cost of this order is
 money not collected until somebody looks, never money collected twice.
 
@@ -66,12 +67,13 @@ class ChargeRejected(Exception):
 
 
 class OverageUnsettled(RuntimeError):
-    """A charge was sent and its outcome is unknown. The claim stays: no later run retries it."""
+    """The period is claimed and no charge is known for it: the outcome of one was lost, the claim
+    could not be given back, or the run that took it died. The claim stays, and no run retries it."""
 
     def __init__(self, tenant_id: str, period: str) -> None:
         self.tenant_id = tenant_id
         self.period = period
-        super().__init__(f"the overage charge of period {period} has an unknown outcome")
+        super().__init__(f"the overage of period {period} is claimed and no charge is known for it")
 
 
 class PeriodNotClosed(ValueError):
@@ -339,6 +341,12 @@ class OverageBiller:
     ``own_key_overage_factor`` took effect. ``describe(charge)`` writes the invoice line.
     ``empty_split_is_full_price`` is :func:`overage_origin_split`'s.
 
+    ``charge_of(tenant_id, period)`` answers the item id of a charge already made, from the audit or
+    from the provider (:func:`overage_key`), and ``None`` when it knows of none. It is asked when the
+    claim turns out to be held already, and is required to charge: without it a run that died between
+    the claim and the charge looks like a period that was billed. ``claim_proves_charge=True`` takes it
+    for one. Unsafe: that money is never collected, and nobody is told.
+
     ``charge_at_current_terms=True`` does without ``terms_of``: every period is charged by the terms the
     subscription states today, over ``plan_of(sub)``, the :class:`PlanDefinition` it names
     (``zero_terms_mean_plan`` is :func:`resolve_billing_terms`'s). Unsafe: a tenant that moved to a
@@ -359,6 +367,8 @@ class OverageBiller:
                  audit: Optional[Callable[[str, str, str, dict], Awaitable[Any]]] = None,
                  zero_terms_mean_plan: bool = False, release_on_unknown_outcome: bool = False,
                  empty_split_is_full_price: bool = False,
+                 charge_of: "Optional[Callable[[str, str], Awaitable[Optional[str]]]]" = None,
+                 claim_proves_charge: bool = False,
                  is_conflict: Callable[[Exception], bool] = is_idempotency_conflict) -> None:
         if charge_at_current_terms is True:
             if plan_of is None or terms_of is not None:
@@ -366,6 +376,9 @@ class OverageBiller:
         elif terms_of is None or plan_of is not None or zero_terms_mean_plan is True:
             raise TypeError("terms_of is required, and plan_of and zero_terms_mean_plan go with "
                             "charge_at_current_terms=True")
+        if charge is True and (charge_of is None) is not (claim_proves_charge is True):
+            raise TypeError("charge_of is required to charge, or claim_proves_charge=True in its place")
+        self._charge_of = charge_of
         self._terms_of = terms_of
         self._meter = meter
         self._subs = subscriptions
@@ -457,8 +470,9 @@ class OverageBiller:
         if not isinstance(description, str) or not description.strip():
             raise ValueError("the invoice line is blank")
         if await self._meter.claim_overage(tenant_id, period) is not True:
+            item_id = await self._charge_behind(charge)
             logger.info("event=overage_already_billed tenant=%s period=%s", tenant_id, period)
-            return ended(OverageStatus.ALREADY_BILLED, tokens=tokens)
+            return ended(OverageStatus.ALREADY_BILLED, tokens=tokens, item_id=item_id)
         try:
             item_id = await self._gateway.create_invoice_item(
                 customer_id, amount=amount, currency=self._currency, description=description,
@@ -507,6 +521,23 @@ class OverageBiller:
             logger.error("event=overage_origin_unavailable tenant=%s period=%s", tenant_id, period)
             raise
 
+    async def _charge_behind(self, charge: OverageCharge) -> str:
+        """The item id behind a claim that is not ours. A claim is not a charge: the run that took it may
+        have died before it sent one."""
+        if self._charge_of is None:
+            return ""
+        item_id, error = None, "-"
+        try:
+            item_id = await self._charge_of(charge.tenant_id, charge.period)
+        except Exception as exc:       # noqa: BLE001 - told by class; not knowing is not a charge
+            error = type(exc).__name__
+        if isinstance(item_id, str) and item_id.strip():
+            return item_id
+        logger.error("event=overage_claim_without_charge tenant=%s period=%s amount=%.2f error=%s - "
+                     "claimed and not known to be charged: look it up at the provider",
+                     charge.tenant_id, charge.period, charge.amount, error)
+        raise OverageUnsettled(charge.tenant_id, charge.period)
+
     async def _after_failure(self, exc: Exception, charge: OverageCharge) -> OverageOutcome:
         """The gateway raised with the period claimed. The claim goes back only when nothing was
         created, or by the option that says so."""
@@ -518,12 +549,16 @@ class OverageBiller:
                          charge.amount)
             return OverageOutcome(tenant_id, period, OverageStatus.CONFLICT, tokens=charge.tokens)
         if rejected or self._release_on_unknown:
-            await self._meter.release_overage(tenant_id, period)
-            logger.error("event=overage_charge_failed tenant=%s period=%s amount=%.2f error=%s - "
-                         "the period was given back", tenant_id, period, charge.amount, error)
-            raise exc
-        logger.error("event=overage_unsettled tenant=%s period=%s amount=%.2f error=%s - the "
-                     "outcome is unknown and the claim stays: look it up at the provider",
+            try:
+                await self._meter.release_overage(tenant_id, period)
+            except Exception as failed:  # noqa: BLE001 - the claim stays, and that has to be told
+                error = f"{error},{type(failed).__name__}"
+            else:
+                logger.error("event=overage_charge_failed tenant=%s period=%s amount=%.2f error=%s - "
+                             "the period was given back", tenant_id, period, charge.amount, error)
+                raise exc
+        logger.error("event=overage_unsettled tenant=%s period=%s amount=%.2f error=%s - no charge is "
+                     "known and the claim stays: look it up at the provider",
                      tenant_id, period, charge.amount, error)
         raise OverageUnsettled(tenant_id, period) from None
 
@@ -532,8 +567,8 @@ class OverageBiller:
         """Settle every tenant once. One tenant's failure never stops the rest.
 
         ``{billed, failed, total, dry_run}``; a rehearsal adds ``would_bill``, ``would_total`` and
-        ``would_charge``; a run that left charges with an unknown outcome adds ``unsettled``, the
-        tenants somebody has to look up; one that could not learn the terms of a period adds
+        ``would_charge``; a run that found or left a claim with no known charge adds ``unsettled``,
+        the tenants somebody has to look up; one that could not learn the terms of a period adds
         ``terms_unavailable``, the tenants it did not charge for that. An unusable ``period`` raises
         before the first tenant."""
         if isinstance(tenant_ids, (str, bytes)):
