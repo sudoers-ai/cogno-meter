@@ -128,6 +128,9 @@ class GuardPolicy:
     * ``on_identity_failure``: the contact's record raised, or the identity carries no id. ``ALLOW``
       drops the contact's money ceiling for the turn where the plan lets a contact raise it, and
       keeps the plan's where it does not.
+    * ``without_contact_records``: ``True`` accepts a guard with no ``identities`` store. A ceiling
+      saved on a contact's own record is then never applied: the contact is held to the one the
+      identity at hand carries, or to the plan's.
     * ``on_unknown_tenant``: ``ALLOW`` serves a turn that belongs to nobody, on the fallback plan's
       limits and with no ceiling.
     * ``raise_store_errors``: ``True`` lets the exception of the tenant or subscription store out
@@ -153,6 +156,7 @@ class GuardPolicy:
 
     on_ledger_failure: OnFailure
     on_identity_failure: OnFailure = OnFailure.REFUSE
+    without_contact_records: bool = False
     on_unknown_tenant: OnFailure = OnFailure.REFUSE
     raise_store_errors: bool = False
     lenient_records: bool = False
@@ -166,8 +170,8 @@ class GuardPolicy:
         for name in ("on_ledger_failure", "on_identity_failure", "on_unknown_tenant"):
             if not isinstance(getattr(self, name), OnFailure):
                 raise TypeError(f"{name} must be an OnFailure")
-        for name in ("raise_store_errors", "lenient_records", "zero_terms_mean_plan",
-                     "clamp_excluded_spend", "waived_limit_hides_ceiling"):
+        for name in ("without_contact_records", "raise_store_errors", "lenient_records",
+                     "zero_terms_mean_plan", "clamp_excluded_spend", "waived_limit_hides_ceiling"):
             if not isinstance(getattr(self, name), bool):
                 raise TypeError(f"{name} must be True or False")
         if read_amount(self.degrade_multiple, "degrade_multiple") is None:
@@ -413,6 +417,8 @@ class BudgetGuard:
     Stores: ``tenants.get(tenant_id)`` (an object with ``settings``), ``subscriptions.get(...)``
     (``status``, ``monthly_token_limit``, ``overage_price``), ``identities.get(tenant_id, user_id)``
     (``extra``), ``events`` (:class:`SpendLedger`), ``usage`` (:class:`MonthlyUsage`).
+    ``identities`` is required: without it a ceiling saved on a contact's record would be skipped
+    with nothing to show for it. :attr:`GuardPolicy.without_contact_records` gives it up by name.
 
     Functions the deployment owns: ``plan_id_of(sub)`` names the LIVE plan (``sub`` is ``None``
     without a subscription), ``is_expired(sub)`` answers ``False`` for a running one, ``period()``
@@ -431,7 +437,7 @@ class BudgetGuard:
                  plan_id_of: Callable[[Any], Optional[str]], is_expired: Callable[[Any], bool],
                  period: Callable[[], str], subscriptions: Any = None,
                  events: Optional[SpendLedger] = None, usage: Optional[MonthlyUsage] = None,
-                 identities: Any = None, exempt_tenants: Iterable[str] = (),
+                 identities: Any, exempt_tenants: Iterable[str] = (),
                  render: Optional[Callable[[Reason, Any], str]] = None,
                  audit: Optional[AuditFn] = None,
                  alert: Optional[Callable[[str], Awaitable[Any]]] = None,
@@ -441,6 +447,9 @@ class BudgetGuard:
                  digest: Optional[Callable[[str], str]] = None) -> None:
         if not isinstance(policy, GuardPolicy):
             raise TypeError("policy must be a GuardPolicy")
+        if identities is None and not policy.without_contact_records:
+            raise TypeError("identities is required: without it a contact's own ceiling is never "
+                            "read. GuardPolicy(without_contact_records=True) accepts that")
         self._tenants = tenants
         self._subs = subscriptions
         self._events = events

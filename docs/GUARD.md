@@ -54,6 +54,7 @@ answers `daily_spend_brl` and `daily_tokens` over the last 24 hours, and `usage.
 | --- | --- | --- |
 | `on_ledger_failure` | none, you choose | `ALLOW`: while the ledger is down there is no ceiling at all. |
 | `on_identity_failure` | `REFUSE` | `ALLOW`: a contact whose record failed may have no money ceiling for the turn. |
+| `without_contact_records` | `False` | `True`: a guard with no `identities` store never applies the ceiling saved on a contact's record. |
 | `on_unknown_tenant` | `REFUSE` | `ALLOW`: a turn of an unknown tenant runs with no ceiling. |
 | `raise_store_errors` | `False` | `True`: the exception of the tenant or subscription store reaches the caller, with its text. |
 | `lenient_records` | `False` | `True`: a mistyped ceiling counts as no ceiling. |

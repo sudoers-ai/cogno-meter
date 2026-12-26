@@ -35,10 +35,12 @@ class Rig:
         self.ledger = Ledger() if ledger is None else ledger
         self.monthly = Monthly(used)
         self.identities = Store(stored)
+        no_store = "identities" in kw and kw["identities"] is None
+        policy = {**({"without_contact_records": True} if no_store else {}), **(policy or {})}
         self.audits, self.alerts, self.degraded = [], [], []
         args = dict(tenants=self.tenants, subscriptions=self.subs, events=self.ledger,
                     usage=self.monthly, identities=self.identities, catalogue=catalogue,
-                    policy=GuardPolicy(**{"on_ledger_failure": REFUSE, **(policy or {})}),
+                    policy=GuardPolicy(**{"on_ledger_failure": REFUSE, **policy}),
                     plan_id_of=lambda s: getattr(s, "plan_id", None),
                     is_expired=lambda s: s.expired, period=lambda: "2031-04",
                     audit=self._audit, alert=self._alert, on_degraded=self.degraded.append)
@@ -163,6 +165,23 @@ async def test_the_contact_own_ceiling_is_read_from_the_store_or_the_identity():
     assert rig.identities.calls == []
     for empty in (None, SimpleNamespace(extra=None), SimpleNamespace(extra={"other": 1})):
         await Rig(ledger=Ledger(contact_spend=0.2), stored=empty).allowed(contact())
+
+
+async def test_a_guard_that_cannot_read_a_contacts_own_ceiling_is_not_built():
+    """The record says 1.00 and the contact spent 20.00, on a plan whose ceiling is 25.00."""
+    roomy = PlanCatalogue({"seed": plan(daily_budget_brl=0.0, identity_daily_budget_brl=25.0)},
+                          fallback_id="seed")
+    case = dict(catalogue=roomy, ledger=Ledger(contact_spend=20.0),
+                stored=SimpleNamespace(extra={"daily_budget_brl": 1.0}))
+    assert (await Rig(**case).refused(contact())).reason is BudgetReason.IDENTITY_DAILY
+    with pytest.raises(TypeError, match="identities is required"):
+        Rig(**case, identities=None, policy={"without_contact_records": False})
+    wired = dict(tenants=None, catalogue=roomy, plan_id_of=str, is_expired=bool, period=str)
+    with pytest.raises(TypeError, match="identities"):
+        BudgetGuard(**wired, policy=GuardPolicy(on_ledger_failure=REFUSE))
+    await Rig(**case, identities=None).allowed(contact())                  # given up, by name
+    own = Rig(**case, identities=None)
+    assert (await own.refused(contact(daily_budget_brl=1.0))).reason is BudgetReason.IDENTITY_DAILY
 
 
 async def test_an_id_whose_stored_record_does_not_count_keeps_the_plan_ceiling():
@@ -734,6 +753,7 @@ async def test_the_audit_rounds_money_to_four_places():
     {"on_ledger_failure": REFUSE, "on_identity_failure": "allow"},
     {"on_ledger_failure": REFUSE, "on_unknown_tenant": None},
     {"on_ledger_failure": REFUSE, "raise_store_errors": 1},
+    {"on_ledger_failure": REFUSE, "without_contact_records": 1},
     {"on_ledger_failure": REFUSE, "lenient_records": "true"},
     {"on_ledger_failure": REFUSE, "zero_terms_mean_plan": 1},
     {"on_ledger_failure": REFUSE, "clamp_excluded_spend": 1},
@@ -753,7 +773,8 @@ def test_the_ledger_policy_has_no_default():
     with pytest.raises(AttributeError):
         GuardPolicy(on_ledger_failure=REFUSE).on_ledger_failure = ALLOW  # type: ignore[misc]
     with pytest.raises(TypeError, match="GuardPolicy"):
-        BudgetGuard(tenants=None, catalogue=CATALOGUE, plan_id_of=str, is_expired=bool, period=str,
+        BudgetGuard(tenants=None, identities=None, catalogue=CATALOGUE, plan_id_of=str,
+                    is_expired=bool, period=str,
                     policy={"on_ledger_failure": ALLOW})  # type: ignore[arg-type]
 
 
