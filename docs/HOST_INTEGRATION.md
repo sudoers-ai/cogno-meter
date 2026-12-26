@@ -2,7 +2,7 @@
 
 How to wire `cogno-meter` into a real application. The library ships the
 **pricing + overage math**, the **subscription rules**, the **daily exchange rate**, a
-**payment-provider gateway**, the **ledger** of what was used and the **guard** that spends by it; the host owns the **values and the persistence**. This is the human-facing companion to `examples/host_min.py`.
+**payment-provider gateway**, the **ledger** of what was used, the **guard** that spends by it and the **reports** that tell it; the host owns the **values and the persistence**. This is the human-facing companion to `examples/host_min.py`.
 
 > TL;DR — feed `meter(...)` a period's `UsageRecord`s (tokens from cogno-synapse,
 > chars from cogno-vox), a `Plan`, and a `PriceBook`. It returns a `Bill`: what to
@@ -21,8 +21,10 @@ How to wire `cogno-meter` into a real application. The library ships the
 | `DailyFxRates`: the USD→BRL rate of a UTC day | **meter** |
 | `StripeBillingGateway`: checkout, portal, webhook signature, invoice item | **meter** |
 | The provider's keys and price ids; the webhook endpoint; who may act for which tenant | **host** |
-| `cogno_meter.ledger`: usage rows, period totals, who is charged for a call, the reports | **meter** |
+| `cogno_meter.ledger`: usage rows, period totals, who is charged for a call, the reads by day, person or model | **meter** |
 | `cogno_meter.guard`: whether a turn may run, and the overage of a closed period | **meter** |
+| `cogno_meter.reports`: cost reports, and the reading of an audit trail | **meter** |
+| Role names, directories, the description of the cost tool a model reads | **host** |
 | Durable stores: the ledger's tables, the subscription rows, the daily rates; billing period boundaries | **host** |
 | Per-tenant model overrides, BYOK key storage, when a period is billed | **host** |
 
@@ -558,3 +560,39 @@ Before you pass `charge=True`:
 1. Run the rehearsal, and read `would_charge`, `terms_unavailable` and `unsettled`.
 2. Decide who looks at `unsettled` and `terms_unavailable` after each run, and how they release a claim.
 3. Do not turn a timeout into `ChargeRejected`: it gives the period back, and the next run may charge it again.
+
+---
+
+## 12. The reports: telling what was spent
+
+`cogno_meter.reports` reads the stores you already gave the ledger. Its contract is [`REPORTS.md`](REPORTS.md).
+Give `CostReports`:
+
+| Argument | What it decides |
+| --- | --- |
+| the ledger | the `UsageEventStore` of section 10, or any object with its five reads (`SpendReads`) |
+| `rules` | the SAME `LedgerRules` the store was given |
+| `reach_of` | whose figures a role sees: `Reach.EVERYONE`, `Reach.OWN`, or nothing |
+| `tz_name` | the zone a day is read in; a callable is asked on every report |
+| `people`, `rooms`, `room_prefix_of` | the names behind the ids, and what the sessions of a room start with |
+| `search_name`, `search_room_name` | how near a typed name may be; without them only an equal name |
+
+**Who is asking comes from your session.** `tenant_id`, `role`, `caller_id` and `in_shared_room` are never
+filled from what a model wrote. `user_id`, `person` and `group` are, and they only narrow a report.
+
+**An argument that was left out is `None`.** A tool whose schema writes `""` for it turns it into `None`
+first: a blank `user_id` or `person` is refused, because it says that a person was meant and not who.
+
+**Show the status, not only the text.** `UNREAD` is a read that failed: do not draw it as a zero, and do not
+let a model summarize it as "nothing was spent".
+
+**Read the total and the lines of one instant, if your store can.** Two statements with a turn written
+between them do not add up. The report asks once more, and then says that it was not measured. One snapshot
+for all the statements of a `spend_breakdown` keeps that rare: only the parts of a line are another call.
+
+**An id can be a phone number.** Over a messaging channel the ids of people, conversations and rooms are
+addresses. They stay out of every report unless `raw_ids=True`.
+
+The two directories and the audit trail answer for ONE company per call. A row that carries another
+company's `tenant_id` is left out of a directory, and fails the reading of a trail. A page of the trail may
+be shorter than the one that was asked for; an empty one is its end.
