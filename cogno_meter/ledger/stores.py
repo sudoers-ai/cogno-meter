@@ -296,11 +296,15 @@ class InMemoryUsageEventStore:
 
     def _window(self, tenant_id: Optional[str], identity_id: Optional[str], window_s: float,
                 across_companies: bool = False) -> "Iterator[UsageEvent]":
-        """The rows the daily ceiling counts: the last ``window_s`` seconds, no maintenance."""
+        """The rows the daily ceiling counts: the last ``window_s`` seconds, no maintenance.
+
+        Every company is added up when that is asked for by name, and never because the company came
+        out empty: an unchecked ledger refuses that one too."""
         if self._checked:
             check_switch(across_companies, "across_companies")
-            if not (across_companies and tenant_id is None):
-                check_company(tenant_id)
+        if not (across_companies is True and tenant_id is None):
+            check_company(tenant_id)
+        if self._checked:
             check_identity(identity_id)
             check_positive(window_s, "window_s", most=_MAX_WINDOW_S)
         cutoff = self._clock() - window_s

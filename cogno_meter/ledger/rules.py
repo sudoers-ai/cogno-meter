@@ -117,7 +117,8 @@ class LedgerRules:
     #: ``True`` takes every company, period and window as it is given, and an amount of any size.
     #: Unsafe: a blank company is written and read like a real one, and an instant in milliseconds is
     #: a row no window finds. An amount that is no amount (NaN, infinite, below zero, not a number) is
-    #: refused all the same: one of them spoils every total it enters.
+    #: refused all the same: one of them spoils every total it enters. So is a ceiling's window that
+    #: names no company, which would add up everybody's.
     unchecked: bool = False
 
     def __post_init__(self) -> None:

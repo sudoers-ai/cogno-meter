@@ -323,13 +323,32 @@ async def test_taken_as_given_the_ledger_holds_the_event_itself():
     assert await store.tenant_spend("bakery-one") == 9.0
 
 
+@pytest.mark.parametrize("nobody", [None, "", "  "], ids=["none", "empty", "blank"])
+@pytest.mark.parametrize("rules", [RULES, AS_GIVEN], ids=["checked", "unchecked"])
+async def test_a_company_that_came_out_empty_is_not_every_company(rules, nobody):
+    """Two companies, 605.00 between them, and a window asked for with no company at all."""
+    store = await ledger(row(provider_cost_usd=1.0, fx_usd_brl=5.0),
+                         row(tenant_id="florist-two", provider_cost_usd=100.0, fx_usd_brl=6.0),
+                         rules=rules)
+    everybody = dict(tenant_id=None, across_companies=True)
+    assert await store.daily_spend_brl(**everybody) == 605.0
+    for ask in (store.daily_spend_brl(tenant_id=nobody), store.daily_tokens(tenant_id=nobody),
+                store.session_spend_brl(tenant_id=nobody, session_prefix="s"),
+                store.session_spend_brl(tenant_id=nobody, session_prefix=""),
+                store.synthetic_spend_brl(tenant_id=nobody, prefix="test-")):
+        assert await refused(ask) == ("company_missing", "tenant_id")
+    for almost in (1, "yes"):
+        assert (await refused(store.daily_spend_brl(tenant_id=nobody, across_companies=almost)))[0] in (
+            "company_missing", "not_a_switch")
+
+
 async def test_taken_as_given_a_read_checks_nothing():
     store = await ledger(row(identity_id=None), rules=AS_GIVEN)
     assert await store.top_identities("bakery-one", limit=-1) == []
     assert await store.conversation_spend_brl(
         tenant_id="bakery-one", identity_ids=[""], room_prefixes=[]) == ({"": 5.0}, {})
     assert await store.by_stage("") == []
-    assert await store.daily_spend_brl(tenant_id=None) == 5.0
+    assert await store.daily_spend_brl(tenant_id=None, across_companies=True) == 5.0
     assert await store.daily_tokens(tenant_id="bakery-one", window_s=math.nan) == 0
     assert (await store.identity_spend_summary("", "", onboarded_at=None)).has_rows is False
     assert (await store.spend_breakdown("bakery-one", granularity="model", since=0, until=NOW,
