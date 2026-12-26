@@ -6,9 +6,10 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from reports_world import BAKERY, ledger, reports_over
+from reports_world import BAKERY, NOW, ledger, reports_over
 
-from cogno_meter.reports import AskPolicy, CostQuestion, CostReports, answer_cost_question
+from cogno_meter.reports import (AskPolicy, ClosedView, CostQuestion, CostReports, TrailReports,
+                                 answer_cost_question)
 
 GUIDE = (Path(__file__).parents[2] / "docs" / "REPORTS.md").read_text(encoding="utf-8")
 BLOCKS = re.findall(r"^```python\n(.*?)^```", GUIDE, re.S | re.M)
@@ -33,6 +34,17 @@ async def test_the_question(room, first):
     answer = await run(BLOCKS[1], reports=reports_over(await ledger()), session=session, message_text="",
                        CostQuestion=CostQuestion, answer_cost_question=answer_cost_question)
     assert answer.text.startswith(first)
+
+
+async def test_the_trail():
+    class Store:
+        async def recent(self, tenant_id, *, limit, offset):
+            return [SimpleNamespace(tenant_id=tenant_id, action="LOGIN", actor="rosa", target="", id=1,
+                                    detail='{"outcome": "ok", "name": "Rosa"}', created_at=NOW)]
+
+    answer = await run(BLOCKS[2], audit_store=Store(), ClosedView=ClosedView,
+                       TrailReports=lambda *a, **k: TrailReports(*a, **k, clock=lambda: NOW))
+    assert answer.text.splitlines()[1] == '- [LOGIN] Actor: contact - {"outcome": "ok"}'
 
 
 def test_the_tables_name_every_option_that_loosens():

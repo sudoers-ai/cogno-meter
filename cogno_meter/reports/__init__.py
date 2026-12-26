@@ -7,6 +7,8 @@ cogno_meter.reports — what was spent, told to whoever may know it.
 * :mod:`~cogno_meter.reports.words`: which cut and which window a message names.
 * :mod:`~cogno_meter.reports.windows`: the stretch a figure was added up over, and its name.
 * :mod:`~cogno_meter.reports.access`: whose figures a role may see.
+* :mod:`~cogno_meter.reports.trail`: :class:`TrailReports`, the audit trail of a company, and
+  :mod:`~cogno_meter.reports.redact`, the masking of secrets.
 
 Three rules hold in all of them. A report is about ONE company. What a role may not see is refused, and so
 is everything the role check does not say clearly. A read that failed is "not measured", never zero.
@@ -53,6 +55,16 @@ from cogno_meter.reports.figures import (
     money,
 )
 from cogno_meter.reports.names import Found, NameSearchFailed, SearchName, find_by_name
+from cogno_meter.reports.redact import redact_secrets
+from cogno_meter.reports.trail import (
+    TRAIL_READ_FAILED,
+    AuditTrail,
+    ClosedView,
+    OpenView,
+    TrailReports,
+    matches_action,
+    matches_action_or_whole_id,
+)
 from cogno_meter.reports.windows import (
     COST_WINDOWS,
     DEFAULT_COST_WINDOW,
@@ -105,4 +117,7 @@ __all__ = [
     "whole_history_note", "calendar_buckets", "bucket_bounds", "with_empty_buckets",
     # figures
     "NUMBERS_EN", "NUMBERS_PT_BR", "NUMBERS_PT_BR_EXACT", "NUMBER_STYLES", "money", "count",
+    # the audit trail
+    "TrailReports", "AuditTrail", "ClosedView", "OpenView", "matches_action",
+    "matches_action_or_whole_id", "redact_secrets", "TRAIL_READ_FAILED",
 ]

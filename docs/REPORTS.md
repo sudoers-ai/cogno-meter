@@ -1,7 +1,7 @@
 # `cogno_meter.reports`
 
-What was spent, told to whoever may know it. This package reads a ledger, through small protocols, and
-answers in text and in figures. It writes no query and holds no connection.
+What was spent, told to whoever may know it. This package reads a ledger and an audit trail, through small
+protocols, and answers in text and in figures. It writes no query and holds no connection.
 
 | Module | What it owns |
 | --- | --- |
@@ -11,6 +11,7 @@ answers in text and in figures. It writes no query and holds no connection.
 | `windows` | The stretch a figure was added up over, and the name its header gives it. |
 | `access` | Whose figures a role may see. |
 | `names` | How a typed name finds one person or one room. |
+| `trail`, `redact` | `TrailReports`, the audit trail of a company, and the masking of secrets. |
 
 Yours: the stores, the directories, the role names, the search for a near name, the words of
 `ReportLabels`, and the description a model reads of the tool.
@@ -95,3 +96,16 @@ alone, for whoever stops the call before it is made.
 | `own_totals_in_rooms` | `False` | `True`: in a room, somebody who sees only their own figures reads them aloud. |
 | `raw_evidence` | `False` | `True`: the evidence repeats the arguments as a model wrote them, names included. |
 | `elsewhere` | `""` | A sentence for a dimension the ledger does not have: where your business keeps it. |
+
+## The audit trail
+
+```python
+trail = TrailReports(audit_store, may_read=lambda role: role == "owner",
+                     view=ClosedView(detail_keys=("outcome", "count")))
+answer = await trail.read(tenant_id="bakery-one", role="owner", query="LOGIN", period_hours=48)
+```
+
+`ClosedView` shows the action, the kind of each party (`contact`, `staff`, `panel_login`, `system`) and
+the listed fields of the detail; a query finds a row by its action alone. `OpenView` prints the ids, finds a
+row by a whole id too, and shows what its `detail_of` returns with the secrets masked: it is for a reader who
+may see every person of the company. A read walks at most ten pages, and says when it stopped there.

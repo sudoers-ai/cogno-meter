@@ -34,7 +34,7 @@ def test_every_event_is_listed_with_its_fields():
         name, *fields = re.findall(r"(\w+)=(%?\w+)", message.value)
         assert name[0] == "event" and name[1] not in logged
         logged[name[1]] = frozenset(key for key, _ in fields)
-    assert len(logged) == 4
+    assert len(logged) == 5
     assert logged == _documented()
 
 
