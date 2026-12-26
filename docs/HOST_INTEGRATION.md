@@ -2,7 +2,7 @@
 
 How to wire `cogno-meter` into a real application. The library ships the
 **pricing + overage math**, the **subscription rules**, the **daily exchange rate**, a
-**payment-provider gateway** and the **ledger** of what was used; the host owns the **values and the persistence**. This is the human-facing companion to `examples/host_min.py`.
+**payment-provider gateway**, the **ledger** of what was used and the **guard** that spends by it; the host owns the **values and the persistence**. This is the human-facing companion to `examples/host_min.py`.
 
 > TL;DR — feed `meter(...)` a period's `UsageRecord`s (tokens from cogno-synapse,
 > chars from cogno-vox), a `Plan`, and a `PriceBook`. It returns a `Bill`: what to
@@ -22,6 +22,7 @@ How to wire `cogno-meter` into a real application. The library ships the
 | `StripeBillingGateway`: checkout, portal, webhook signature, invoice item | **meter** |
 | The provider's keys and price ids; the webhook endpoint; who may act for which tenant | **host** |
 | `cogno_meter.ledger`: usage rows, period totals, who is charged for a call, the reports | **meter** |
+| `cogno_meter.guard`: whether a turn may run, and the overage of a closed period | **meter** |
 | Durable stores: the ledger's tables, the subscription rows, the daily rates; billing period boundaries | **host** |
 | Per-tenant model overrides, BYOK key storage, when a period is billed | **host** |
 
@@ -526,3 +527,34 @@ Then write the rows with `record_events(rows, tenant_id=...)`, one call for each
 they came back with: what the totals already hold is not added again. (Those of `platform_tenant` go through
 `record_unbilled_events`, because no total counts them.) A process that lost a row and did not write it
 itself goes on adding it until the day is over, which is too much and never too little.
+
+---
+
+## 11. The guard: ceilings, quota and overage
+
+`cogno_meter.guard.BudgetGuard` says whether a turn may run, and `OverageBiller` charges the excess of a
+closed period. What each option gives up is in [`GUARD.md`](GUARD.md).
+
+| You provide | For |
+| --- | --- |
+| `tenants.get(id)`, `subscriptions.get(id)`, `identities.get(tenant, user)` | the settings, the contract, the contact's own ceiling |
+| `events.daily_spend_brl(...)`, `events.daily_tokens(...)` | what the last day cost: the `Meter` of section 10. With several processes, an object that asks the way that section shows. `None` is "not known", and refuses |
+| `usage.total(id, period)` | the tokens of the month: the `UsageStore` |
+| `plan_id_of`, `is_expired`, `period` | the plan and the clock of your subscriptions |
+| `render(reason, tenant)` | the sentence a person reads, in the tenant's language |
+| `audit`, `alert`, `on_degraded` | your trail and your alarms; a failure there never changes a verdict |
+
+To charge an overage, also:
+
+| You provide | For |
+| --- | --- |
+| `meter`, the first argument | the bill, the split by key and the claim: the `Meter` of section 10 |
+| `terms_of(tenant_id, period)` | the `PeriodTerms` a period ran under. Write them down EVERY month, for every tenant that has a subscription: a month without them is listed, and never charged |
+| `charge_of(tenant_id, period)` | the item id of a charge already made, from your audit or from the provider; `None` when there is none |
+| `gateway.create_invoice_item(...)` | the provider; raise `ChargeRejected` only when it ANSWERED that nothing was created |
+
+Before you pass `charge=True`:
+
+1. Run the rehearsal, and read `would_charge`, `terms_unavailable` and `unsettled`.
+2. Decide who looks at `unsettled` and `terms_unavailable` after each run, and how they release a claim.
+3. Do not turn a timeout into `ChargeRejected`: it gives the period back, and the next run may charge it again.

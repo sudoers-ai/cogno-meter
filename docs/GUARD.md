@@ -1,8 +1,7 @@
 # `cogno_meter.guard`
 
-What a tenant may spend, and what is charged when it spends more. The rest of the library is
-arithmetic over numbers you hand in; this package also reads your stores, through small protocols,
-and decides.
+What a tenant may spend, and what is charged when it spends more. This package reads your stores,
+through small protocols, and decides.
 
 | Module | What it owns |
 | --- | --- |
