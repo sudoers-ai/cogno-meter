@@ -119,3 +119,9 @@ the listed fields of the detail; a query finds a row by its action alone. `OpenV
 row by a whole id too, and shows what its `detail_of` returns with the secrets masked: it is for a reader who
 may see every person of the company. A read walks at most ten pages, and when there were more it says how
 many rows it read. A store may cut a page short: only an empty page is the end of the trail.
+
+`redact_secrets` masks what a key introduces (`password=…`, `API Key: …`, `"token": "…"`), in JSON and in JSON
+written inside JSON, the password of an address (`postgresql://user:…@host`), a bearer token and a PEM block.
+A value with no clear end is masked to the end of its line; a number under a quoted key has one, and what
+comes after it stays. Its cost is in proportion to the length of the text. It is a net, and not a promise: a
+secret that nothing introduces is not recognised, so `detail_of` is still where it has to be left out.

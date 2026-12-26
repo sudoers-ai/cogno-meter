@@ -341,6 +341,71 @@ def test_what_is_masked(text, masked):
     assert redact_secrets(text) == masked
 
 
+SPOKEN = ("API Key", "Access Key", "Secret Key", "private key", "AWS secret access key", "senha", "SENHA")
+
+
+@pytest.mark.parametrize("key", SPOKEN)
+def test_a_key_is_read_as_people_write_it(key):
+    assert redact_secrets(f"the {key}: zq7-Xk9\nnext") == f"the {key}: ***REDACTED***\nnext"
+    assert redact_secrets(f"the {key} = 'zq7-Xk9' ok") == f"the {key} = '***REDACTED***' ok"
+    assert redact_secrets(f"the {key} was changed") == f"the {key} was changed"
+
+
+@pytest.mark.parametrize("secret", ["zq7-Xk9", 'a "quoted" one', "ends in a backslash\\", "it's, one", "\\\"", "é\n x", ""])
+@pytest.mark.parametrize("depth", [0, 1, 2, 3])
+def test_a_secret_inside_json_inside_json(secret, depth):
+    """Whatever the depth, what comes back is the same JSON with the value masked."""
+    text = json.dumps({"password": secret, "n": 1, "note": "kept"})
+    for _ in range(depth):
+        text = json.dumps({"detail": text, "after": "kept too"})
+    found = json.loads(redact_secrets(text))
+    for _ in range(depth):
+        assert found["after"] == "kept too"
+        found = json.loads(found["detail"])
+    assert found == {"password": "***REDACTED***", "n": 1, "note": "kept"}
+
+
+@pytest.mark.parametrize("text, masked", [
+    ('\\"token\\": \\"never closed, n=1\nnext', '\\"token\\": \\"***REDACTED***\nnext'),
+    ('\\"token\\": \\"cut" and more', '\\"token\\": \\"***REDACTED***'),
+    ('\\"token\\": "another depth" x', '\\"token\\": "***REDACTED***'),
+    ('token=\\"no key was quoted\\" x', "token=***REDACTED***"),
+    ('the API key: "token": "zq7" x\nnext', 'the API key: "***REDACTED***\nnext'),
+    ('token="a\rzq7" : x\nnext', 'token="***REDACTED***\nnext'),
+    ('\\\\"token\\\\": \\\\"no such depth\\\\" x', '\\\\"token\\\\": ***REDACTED***')],
+    ids=["open", "cut by the text around it", "two depths", "no quoted key", "a key where the value is",
+         "a line break of its own", "two backslashes"])
+def test_a_value_with_no_clear_end_is_masked_to_the_end_of_its_line(text, masked):
+    assert redact_secrets(text) == masked
+
+
+@pytest.mark.parametrize("value", ["5", "-1.50", "2e9", "null", "true", "False", "None"])
+def test_a_value_that_is_no_text_does_not_take_the_rest_of_the_line(value):
+    for before, after in ((f'{{"token": {value}, "user": "rosa"}}', '{"token": ***REDACTED***, "user": "rosa"}'),
+                          (f"{{'n': 1, 'token':{value}}} ok", "{'n': 1, 'token':***REDACTED***} ok"),
+                          (f'[{{\\"token\\": {value} }}] ok', '[{\\"token\\": ***REDACTED*** }] ok')):
+        assert redact_secrets(before) == after
+    for unclear in (f'"token": {value} and more', f'"token": {value}, and more', f"token: {value}, 'x': 1",
+                    f'"token": {value}x, "user": "rosa"'):
+        assert redact_secrets(unclear).split(":", 1)[1] == " ***REDACTED***"
+
+
+@pytest.mark.parametrize("password", ["zq7-Xk9", "a@b", "a:b", "a/b", "a/b@c", "p%40", 'q"q', "q'q", "***"])
+@pytest.mark.parametrize("scheme, user", [("postgresql", "app"), ("redis", ""), ("postgresql+driver", "a.b-c"), ("https", "a%40b")])
+def test_the_password_of_an_address_is_masked(scheme, user, password):
+    text = f'to "{scheme}://{user}:{password}@db.example:5432/x?a=1", then {scheme}://{user}:{password}@h ok'
+    assert redact_secrets(text) == (f'to "{scheme}://{user}:***REDACTED***@db.example:5432/x?a=1", then '
+                                    f"{scheme}://{user}:***REDACTED***@h ok")
+
+
+@pytest.mark.parametrize("text", [
+    "https://shop.example:8443/users/rosa@example.com", "https://shop.example/a:b/rosa@example.com",
+    "https://rosa@shop.example:80", "ask rosa@example.com at 10:30", "http://[2001:db8::1]:80/x",
+    '{"url":"http://shop.example:80","by":"rosa@example.com"}', "://", "://:", "http://a:b"])
+def test_an_address_with_no_password_stays_as_it_is(text):
+    assert redact_secrets(text) == text
+
+
 def test_a_key_block_is_masked_whole_even_when_it_never_ends():
     block = "-----BEGIN EC KEY-----\nMIIabc\nxyz\n-----END EC KEY-----"
     assert redact_secrets(f"a {block} b") == "a ***REDACTED PEM BLOCK*** b"
@@ -365,7 +430,15 @@ HOSTILE = {
     "a key and spaces": filled("token", " "), "a value of spaces": filled("token=", " "),
     "keys that open and never close": filled("", "token='a\n"), "key blocks that never end": filled("", "-----BEGIN A-----"),
     "key blocks that nearly end": filled("-----BEGIN A-----", "-----END A "), "bearers": filled("", "bearer "),
-    "a bearer and letters": filled("bearer ", "a"), "ordinary words": filled("", "a password was changed. ")}
+    "a bearer and letters": filled("bearer ", "a"), "ordinary words": filled("", "a password was changed. "),
+    "a key and backslashes": filled("token", "\\"), "backslashes before a value": filled("token=", "\\"),
+    "escaped keys": filled("", '\\"token\\": \\"a\\", '), "escaped and never closed": filled('\\"token\\": \\"', "\\\\\\\\\""),
+    "every depth, never closed": filled("", "".join(f'{s}"token{s}": {s}"a\r' for s in ("", "\\", "\\" * 3, "\\" * 7))),
+    "digits": filled('"token": ', "1"), "digits and spaces": filled('"token": 1', " "),
+    "numbers": filled("", '"token": 1, '), "numbers and line breaks": filled("", '"token": 1\n\n\n\n'),
+    "fractions": filled('"token": ', "1.1e"), "addresses": filled("", "x://a:b@c "), "one address": filled("x://a:", "b"),
+    "addresses in one word": filled("", "x://a:b"), "addresses and signs": filled("", "x://a:b@"),
+    "an address and quotes": filled("x://a:", "'\""), "a user and no end": filled("x://", "a"), "slashes": filled("", "://")}
 
 
 @pytest.mark.parametrize("text_of", HOSTILE.values(), ids=HOSTILE)
