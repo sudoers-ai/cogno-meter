@@ -113,3 +113,17 @@ compares this table with the code, both ways.
 | `overage_audit_failed` | WARNING | The audit sink raised after a charge. |
 | `overage_run_done` | INFO | The counts of a whole run. |
 | `billing_groups_read_failed` | WARNING | The room ranking could not be read. |
+
+## The reports (`cogno_meter.reports`)
+
+Every event of the reports is a WARNING: a read failed, and the answer says that it was not measured. No
+line names a company, a person or an amount, and an exception appears by its class only: the text of a
+driver's error carries hosts, users and values. `tests/unit/test_reports_logging.py` compares this table
+with the code, both ways.
+
+| Event | Fields | Meaning |
+| --- | --- | --- |
+| `cost_report_failed` | `error` | the ledger refused a read, or answered something that is no amount; the report has no figures |
+| `report_last_day_unread` | `error` | the spend of the last 24 hours could not be read; its line says so and the rest of the summary stands |
+| `report_directory_unread` | `directory`, `error` | `people`, `rooms` or `entry_date` could not be read; a name is written as not read, and a search by name is not answered |
+| `report_name_search_failed` | `error` | the search for a typed name failed, or named nobody on the list; nobody was looked up |

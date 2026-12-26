@@ -1,0 +1,76 @@
+# `cogno_meter.reports`
+
+What was spent, told to whoever may know it. This package reads a ledger, through small protocols, and
+answers in text and in figures. It writes no query and holds no connection.
+
+| Module | What it owns |
+| --- | --- |
+| `costs` | `CostReports`: a window cut by day, conversation, person, room, model or persona; the summary, the breakdown by stage, one person's profile. |
+| `words` | Which cut and which window a message names, in Portuguese, Spanish and English. |
+| `windows` | The stretch a figure was added up over, and the name its header gives it. |
+| `access` | Whose figures a role may see. |
+| `names` | How a typed name finds one person or one room. |
+
+Yours: the stores, the directories, the role names, the search for a near name, the words of
+`ReportLabels`, and the description a model reads of the tool.
+
+## The cost of a company
+
+```python
+import asyncio
+import time
+
+from cogno_meter.ledger import InMemoryUsageEventStore, LedgerRules, UsageEvent
+from cogno_meter.reports import CostReports, reach_of_roles
+
+rules = LedgerRules(unstamped_rate=5.0)
+ledger = InMemoryUsageEventStore(rules)
+reports = CostReports(ledger, rules=rules, tz_name="America/Sao_Paulo",
+                      reach_of=reach_of_roles(everyone={"owner"}, own={"clerk"}))
+
+
+async def main():
+    now = time.time()
+    await ledger.record_many([UsageEvent(
+        tenant_id="bakery-one", period=time.strftime("%Y-%m", time.gmtime(now)), stage="ego",
+        model="m-small", modality="llm", tokens_in=900, tokens_out=100, total_tokens=1000,
+        provider_cost_usd=0.02, identity_id="rosa", created_at=now - 1, persona_id="coach")])
+    answer = await reports.figures(tenant_id="bakery-one", role="owner", granularity="persona")
+    print(answer.text)            # - coach: 1,000 tokens | R$ 0.1000
+    print(answer.data["total"])   # the same figures, not rounded, for a chart
+
+
+asyncio.run(main())
+```
+
+An answer carries its **status**:
+
+| Status | Meaning |
+| --- | --- |
+| `MEASURED` | The figures were read. Nothing spent is then a measured zero. |
+| `REFUSED` | Who asked may not see it, or it asks for something that is not there. |
+| `UNREAD` | A read failed. `data` is `None`, never zeros. |
+
+1. **One company per report.** `tenant_id` is required, and a blank one is refused. A room, a person or a
+   profile that comes back from a store as another company's is dropped or fails the read.
+2. **`reach_of` opens, and nothing else does.** `Reach.EVERYONE` shows the company and each person in it;
+   `Reach.OWN` shows only the rows of `caller_id`, and refuses a question that names anybody else. No
+   check, a check that raises and any other answer refuse.
+3. **`caller_id` comes from your session.** `user_id` and `person` are arguments a model writes.
+4. **Every figure names its window.** The reports about one person that are not a cut add up their whole
+   history, and say so beside the window that was asked for.
+5. **The lines add up.** A report of many lines is cut at 31, and says how many more there are and what
+   they cost.
+
+`CostReports` names every way to be less strict:
+
+| Option | Default | What `True` gives up |
+| --- | --- | --- |
+| `raw_ids` | `False` | The ids of people, conversations and rooms are printed. Over a messaging channel they are phone numbers and chat addresses. |
+| `unread_directory_is_empty` | `False` | A directory that is down reads as one with nobody in it. |
+| `list_rooms_when_unknown` | `False` | A room name nobody has is answered with the names that are registered. |
+
+Without `search_name` only an equal name finds a person, and without `search_room_name` only an equal name
+finds a room. Each is `search(query, [(id, label), ...], said="")` and answers an object with an `outcome`
+(`"sure"` with `chosen.id`, `"ask"` with `options`, or `"none"`). An answer that names nobody on the list is
+a failed search, not a "nobody by that name".
