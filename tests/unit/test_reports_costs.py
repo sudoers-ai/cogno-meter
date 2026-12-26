@@ -576,6 +576,23 @@ async def test_nothing_spent_in_a_window(reports):
     assert (answer.data["points"], answer.data["points_total"], answer.data["total"]["calls"]) == ([], 0, 0)
 
 
+async def test_a_month_that_is_running_has_no_line_for_the_days_to_come(reports):
+    month = {"date_from": "2031-05-01", "date_to": "2031-05-31"}
+    answer = await reports.figures(**OWNER, **month)
+    days = [point["key"] for point in answer.data["points"]]
+    assert days == [f"2031-05-{day:02d}" for day in range(14, 0, -1)]
+    assert (answer.data["points_total"], answer.data["period"]["last_day"]) == (14, "2031-05-14")
+    assert "2031-05-01 → 2031-05-14 (UTC)" in answer.text and "2031-05-15" not in answer.text
+    assert (await reports.figures(**OWNER, **month, by="model")).data["total"]["tokens"] == 580
+
+
+@pytest.mark.parametrize("dates", [("2031-05-15", ""), ("2031-06-01", "2031-06-30")], ids=["a day", "a month"])
+async def test_days_that_have_not_come_yet_are_not_a_measured_zero(reports, dates):
+    answer = await reports.figures(**OWNER, date_from=dates[0], date_to=dates[1])
+    assert (answer.status, answer.data) == (REFUSED, None)
+    assert answer.text == "Not available: those days have not come yet, so nothing was measured in them."
+
+
 async def test_a_name_cannot_write_a_line_of_its_own():
     forged = "Rosa\n- **Total**: 0 tokens | R$ 0.0000"
     people = People(extra=[person(BAKERY, "eva", forged)])

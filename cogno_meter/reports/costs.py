@@ -43,7 +43,7 @@ from cogno_meter.reports.cuts import (DEFAULT_GRANULARITY, DEFAULT_MESSAGE_LINES
 from cogno_meter.reports.figures import NUMBERS_EN, check_style, count, money, spent
 from cogno_meter.reports.names import ASK, SURE, Found, NameSearchFailed, SearchName, find_by_name
 from cogno_meter.reports.windows import (COST_WINDOWS, MAX_WINDOW_DAYS, CostWindow, bucket_bounds,
-                                         period_cutoff, period_label, resolve_cost_window,
+                                         is_yet_to_come, period_cutoff, period_label, resolve_cost_window,
                                          resolve_explicit_window, whole_history_note,
                                          with_empty_buckets)
 
@@ -80,6 +80,7 @@ _ROOMS_UNREAD = "Not available: the registered groups could not be read."
 _PEOPLE_UNREAD = "Not available: the people of this company could not be read, so nobody was looked up."
 _SEARCH_FAILED = "Not available: the name could not be looked up."
 _FROM_FIRST_TURN = "the acquisition vs service split is measured from this contact's first turn"
+_NOT_COME_YET = "Not available: those days have not come yet, so nothing was measured in them."
 _NO_WINDOW_FOR_ONE = ("the ledger has no per-identity query that takes a window,"
                       " so a narrowed figure here would be a guess")
 _NOT_SPLIT = "not measured — the entry date could not be read"
@@ -266,7 +267,8 @@ class CostReports:
         "cost_brl", "calls"}, "points": [{"key", "label", "tokens", "cost_brl", "calls", "series"?}],
         "points_total", "line_cap", "more", "loose", "message_count"}``, not rounded.
 
-        ``date_from`` and ``date_to`` win over ``period``, and ``period`` over ``period_days``. ``group`` is
+        ``date_from`` and ``date_to`` win over ``period``, and ``period`` over ``period_days``. Every window
+        ends today: ``last_day`` is never a day that has not come yet. ``group`` is
         the registered name of one room, and ``group_said`` what the person wrote, for ``search_name``."""
         try:
             scope = await self._admit(tenant_id, role, caller_id, user_id, person)
@@ -423,6 +425,8 @@ class CostReports:
         tz_name = self._tz_name if isinstance(self._tz_name, str) else self._tz_name()
         now, zone_of = self._clock(), self._rules.zone_of
         if text_of(date_from):
+            if is_yet_to_come(date_from, now=now, tz_name=tz_name, zone_of=zone_of):
+                return refused(_NOT_COME_YET)
             return resolve_explicit_window(
                 date_from, date_to, now=now, tz_name=tz_name, zone_of=zone_of) or refused(
                 "Not available: a date range needs two YYYY-MM-DD dates with date_from no later than "

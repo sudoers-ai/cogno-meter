@@ -62,7 +62,9 @@ An answer carries its **status**:
    default of both, is the company as a whole; a blank one is `REFUSED`. A tool whose schema fills an argument
    the model left out with `""` turns it into `None` before it asks.
 4. **Every figure names its window.** The reports about one person that are not a cut add up their whole
-   history, and say so beside the window that was asked for.
+   history, and say so beside the window that was asked for. A window ends today, in the zone of the
+   company: a month asked for while it is running has no line for the days to come, and one that has not
+   begun is `REFUSED`.
 5. **A report about a person is about that person.** The summary and the breakdown by stage of somebody who
    sees everybody are the company's: with a person named they are `REFUSED`, and never the company's total.
    `dimension="user"`, or a `granularity`, answers for one person.

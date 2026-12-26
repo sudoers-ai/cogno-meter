@@ -93,6 +93,31 @@ def test_an_explicit_window():
         assert explicit(*bad) is None, bad
 
 
+def test_an_explicit_window_ends_today_and_not_after():
+    def explicit(start, end, *, now=NOW, tz_name="UTC"):
+        return resolve_explicit_window(start, end, now=now, tz_name=tz_name)
+
+    month = explicit("2031-05-01", "2031-05-31")
+    assert (month.last_day, month.days, month.until) == (date(2031, 5, 14), 14, NOW)
+    assert (month.name, month.label) == ("2031-05-01_2031-05-14",
+                                         "last 14 days: 2031-05-01 → 2031-05-14 (UTC)")
+    assert calendar_buckets(month, "day")[0] == "2031-05-14" and len(calendar_buckets(month, "day")) == 14
+    assert calendar_buckets(explicit("2031-05-01", "2031-07-31"), "month") == ["2031-05"]
+    assert calendar_buckets(explicit("2031-05-12", "2031-06-30"), "week") == ["2031-W20"]
+    # today is the company's: at 01:00 in UTC it is still the 13th there
+    early = datetime(2031, 5, 14, 1, tzinfo=timezone.utc).timestamp()
+    there = explicit("2031-05-10", "2031-05-14", now=early, tz_name="America/Sao_Paulo")
+    assert (there.last_day, there.until) == (date(2031, 5, 13), early)
+    # the days that were asked for are the ones counted against the longest window
+    assert explicit("2031-05-01", "2032-04-30").last_day == date(2031, 5, 14)
+    assert explicit("2031-05-01", "2032-05-01") is None
+
+
+@pytest.mark.parametrize("days", [("2031-05-15", ""), ("2031-05-15", "2031-05-20"), ("2032-01-01", "2032-01-31")])
+def test_a_window_that_has_not_come_yet_is_none(days):
+    assert resolve_explicit_window(*days, now=NOW, tz_name="UTC") is None
+
+
 # ── buckets ───────────────────────────────────────────────────────────────────────────────
 def test_the_buckets_of_a_window_newest_first():
     week = window("this_week")

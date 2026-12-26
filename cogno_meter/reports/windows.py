@@ -89,6 +89,10 @@ def _midnight(day: date, tz: tzinfo) -> float:
     return datetime(day.year, day.month, day.day, tzinfo=tz).timestamp()
 
 
+def _today(now: float, tz: tzinfo) -> date:
+    return datetime.fromtimestamp(now, tz).date()
+
+
 def _zone_name(tz: tzinfo, asked: str) -> str:
     """The name of the zone that was used, which is not the one asked for when the caller's ``zone_of``
     falls back to another."""
@@ -103,7 +107,7 @@ def resolve_cost_window(period: str, *, now: float, tz_name: str, period_days: A
     :data:`MAX_WINDOW_DAYS`, or :data:`DEFAULT_COST_WINDOW` when that is not a number above zero. A name
     that is not one of the windows is ``None``, never "everything": the caller says which ones exist."""
     tz = zone_of(tz_name)
-    today = datetime.fromtimestamp(now, tz).date()
+    today = _today(now, tz)
     name = str(period or "").strip().lower()
     if not name:
         asked = whole(period_days) or 0
@@ -139,21 +143,33 @@ def resolve_explicit_window(date_from: str, date_to: str, *, now: float, tz_name
                             zone_of: ZoneOf = strict_zone) -> "Optional[CostWindow]":
     """The window between two ``YYYY-MM-DD`` days, both included. A blank ``date_to`` is ``date_from``.
 
-    ``None`` when a day cannot be read, they are the wrong way round, or they are more than
-    :data:`MAX_WINDOW_DAYS` apart. A window that reaches today ends at ``now``."""
+    The window ends today, the day it is at ``now`` in that zone, however late ``date_to`` is: a day that
+    has not come yet would read as a day with nothing spent. ``None`` when a day cannot be read, they are
+    the wrong way round, they are more than :data:`MAX_WINDOW_DAYS` apart, or none of them has come yet."""
     tz = zone_of(tz_name)
     try:
         first = _day(text_of(date_from))
         last = _day(text_of(date_to)) if text_of(date_to) else first
-        days = (last - first).days + 1
-        if not 1 <= days <= MAX_WINDOW_DAYS:
+        if not 1 <= (last - first).days + 1 <= MAX_WINDOW_DAYS:
+            return None
+        last = min(last, _today(now, tz))
+        if last < first:
             return None
         since = _midnight(first, tz)
         until = min(_midnight(last + timedelta(days=1), tz), now)
     except (ValueError, OverflowError):
         return None
     return CostWindow(name=f"{first.isoformat()}_{last.isoformat()}", since=since, until=until,
-                      first_day=first, last_day=last, tz_name=_zone_name(tz, tz_name), days=days)
+                      first_day=first, last_day=last, tz_name=_zone_name(tz, tz_name),
+                      days=(last - first).days + 1)
+
+
+def is_yet_to_come(day: str, *, now: float, tz_name: str, zone_of: ZoneOf = strict_zone) -> bool:
+    """Whether ``day`` is a ``YYYY-MM-DD`` day after today."""
+    try:
+        return _day(text_of(day)) > _today(now, zone_of(tz_name))
+    except ValueError:
+        return False
 
 
 # ── the days, weeks and months of a window ────────────────────────────────────────────────
