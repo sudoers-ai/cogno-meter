@@ -372,9 +372,11 @@ def test_a_secret_inside_json_inside_json(secret, depth):
     ('token=\\"no key was quoted\\" x', "token=***REDACTED***"),
     ('the API key: "token": "zq7" x\nnext', 'the API key: "***REDACTED***\nnext'),
     ('token="a\rzq7" : x\nnext', 'token="***REDACTED***\nnext'),
+    ('token="never closed\nthe "next" line', 'token="***REDACTED***\nthe "next" line'),
+    ('token\\=\\"a\\" x', "token\\=***REDACTED***"),
     ('\\\\"token\\\\": \\\\"no such depth\\\\" x', '\\\\"token\\\\": ***REDACTED***')],
     ids=["open", "cut by the text around it", "two depths", "no quoted key", "a key where the value is",
-         "a line break of its own", "two backslashes"])
+         "a line break of its own", "closed on another line", "a backslash and no quote", "two backslashes"])
 def test_a_value_with_no_clear_end_is_masked_to_the_end_of_its_line(text, masked):
     assert redact_secrets(text) == masked
 

@@ -9,6 +9,7 @@ from cogno_meter.ledger import SpendGroup
 from cogno_meter.reports import (bucket_bounds, calendar_buckets, period_cutoff, period_label,
                                  resolve_cost_window, resolve_explicit_window, whole_history_note,
                                  with_empty_buckets)
+from cogno_meter.reports.windows import is_yet_to_come
 
 
 def window(period, **given):
@@ -116,6 +117,12 @@ def test_an_explicit_window_ends_today_and_not_after():
 @pytest.mark.parametrize("days", [("2031-05-15", ""), ("2031-05-15", "2031-05-20"), ("2032-01-01", "2032-01-31")])
 def test_a_window_that_has_not_come_yet_is_none(days):
     assert resolve_explicit_window(*days, now=NOW, tz_name="UTC") is None
+
+
+@pytest.mark.parametrize("day, ahead", [("2031-05-13", False), ("2031-05-14", False), (" 2031-05-15 ", True),
+                                        ("2032-01-01", True), ("soon", False), ("20310601", False), ("", False)])
+def test_a_day_that_has_not_come_yet(day, ahead):
+    assert is_yet_to_come(day, now=NOW, tz_name="UTC") is ahead
 
 
 # ── buckets ───────────────────────────────────────────────────────────────────────────────

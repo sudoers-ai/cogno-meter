@@ -124,11 +124,11 @@ async def test_a_number_of_days(reports, days, label):
 
 
 # ── the reports that are not a cut ────────────────────────────────────────────────────────
-@pytest.mark.parametrize("dimension", ["stage", "Layer"])
+@pytest.mark.parametrize("dimension", ["stage", " Layer "])
 async def test_by_stage(reports, dimension):
     answer = await ask(reports, dimension=dimension, granularity="day")
     assert answer.text.startswith("🧩 AI Token Breakdown by Stage/Persona")
-    assert answer.evidence == ("role=owner", f"dim={dimension.lower()}")
+    assert answer.evidence == ("role=owner", f"dim={dimension.strip().lower()}")
     assert "(Tenant: bakery-one, " in answer.text
 
 

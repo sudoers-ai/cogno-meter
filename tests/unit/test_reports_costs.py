@@ -11,12 +11,12 @@ import pytest
 from reports_world import (BAKERY, DAY, FLORIST, HOUR, NOW, ROWS, RULES, People, Rooms, ledger, person,
                            reports_over, room, used)
 
-from cogno_meter.ledger import (SPEND_GRANULARITIES, InMemoryUsageEventStore, LedgerRules, SpendGroup,
-                                StageRules)
+from cogno_meter.ledger import (SPEND_GRANULARITIES, InMemoryUsageEventStore, LedgerRules,
+                                SpendBreakdown, SpendGroup, StageRules)
 from cogno_meter.reports import (MEASURED, REFUSED, UNREAD, CostReports, CostWindow, Found, LineNames,
                                  Reach, ReportAnswer, ReportLabels, rolling_24h_label)
 from cogno_meter.reports.costs import _Scope, _Unusable
-from cogno_meter.reports.cuts import point_of
+from cogno_meter.reports.cuts import adds_up, point_of
 from cogno_meter.reports.figures import Spent
 
 OWNER = {"tenant_id": BAKERY, "role": "owner"}
@@ -461,6 +461,17 @@ async def test_the_zones_are_read_by_the_rules_of_the_ledger(zone, name):
         assert (data["period"]["tz"], data["total"]["calls"]) == (name, 4)
 
 
+async def test_the_days_to_come_are_those_of_the_rules_of_the_ledger():
+    rules = LedgerRules(unstamped_rate=5.0, stages=RULES.stages, rooms=RULES.rooms,
+                        zone_of=lambda _: timezone(timedelta(hours=-16)))        # there it is still the 13th
+    reports = reports_over(await ledger(rules=rules), rules=rules, tz_name="the shop's")
+    assert (await reports.figures(**OWNER, date_from="2031-05-14")).text.startswith(
+        "Not available: those days have not come yet")
+    assert (await reports.figures(**OWNER, date_from="2031-05-13")).status == MEASURED
+    assert (await reports.figures(**OWNER, date_from="soon")).text.startswith(
+        "Not available: a date range needs two YYYY-MM-DD dates")
+
+
 @pytest.mark.parametrize("cut", ["day", "persona", "user", "group", "group_member", "week", "month"])
 async def test_the_parts_of_a_line_add_up_to_it(reports, cut):
     data = (await reports.figures(**OWNER, granularity=cut, by="model", period="last_30_days")).data
@@ -484,6 +495,14 @@ async def test_the_parts_left_out_of_a_line_are_said(cut, models, more):
     said = [line for line in answer.text.splitlines() if "more" in line]
     assert said == {None: [], 1: ["  - … and 1 more model: 10 tokens | R$ 0.0050"],
                     9: ["  - … and 9 more models: 126 tokens | R$ 0.2250"]}[more]
+
+
+@pytest.mark.parametrize("tokens, usd, said", [(10, 0.0, "90 tokens | R$ 0.0000"), (0, 0.01, "0 tokens | R$ 0.4500")],
+                         ids=["free models", "no tokens"])
+async def test_parts_left_out_are_said_for_their_tokens_and_for_their_cost(tokens, usd, said):
+    rows = [used(BAKERY, "rosa", HOUR, tokens=tokens, usd=usd, model=f"m{i:02d}") for i in range(40)]
+    text = (await reports_over(await ledger(rows)).figures(**OWNER, by="model", period="today")).text
+    assert text.endswith(f"  - … and 9 more models: {said}")
 
 
 async def test_a_split_that_is_not_by_time_shows_every_part():
@@ -795,6 +814,35 @@ async def test_the_parts_a_store_hands_over_make_the_line(figure, off):
             return replace(found, groups=tuple(groups))
 
     assert (await reports_over(Off()).figures(**OWNER, granularity="user", by="model")).status == UNREAD
+
+
+@pytest.mark.parametrize("spoil", [lambda parts: parts[1:], lambda parts: (replace(parts[0], tokens=999), *parts[1:])],
+                         ids=["a part is lost", "a part is more than the line"])
+async def test_the_parts_of_a_day_make_the_day(spoil):
+    store = await ledger([used(BAKERY, "rosa", HOUR, model=f"m{i}") for i in range(3)])
+
+    class Off:
+        async def spend_breakdown(self, *args, **asked):
+            found = await store.spend_breakdown(*args, **asked)
+            return replace(found, groups=spoil(found.groups)) if asked["granularity"] == "model" else found
+
+    assert (await reports_over(store).figures(**OWNER, by="model")).status == MEASURED
+    assert (await reports_over(Off()).figures(**OWNER, by="model")).status == UNREAD
+
+
+@pytest.mark.parametrize("total, shown, closes", [
+    (1e9, 1e9 + 0.5, True), (1e9, 1e9 + 5, False), (0.0, 5e-7, True), (0.0, 5e-6, False), (0.1, 0.1, True)])
+@pytest.mark.parametrize("hidden", [0, 1])
+def test_how_near_two_sums_of_money_are_the_same(total, shown, closes, hidden):
+    line = SpendGroup(key="a", tokens=5, cost_brl=shown, calls=1)
+    found = SpendBreakdown("user", (line,), 1 + hidden, 5, total, 1 + hidden)
+    assert adds_up(found, 1) is closes
+
+
+async def test_lines_left_out_that_cost_nothing_cost_exactly_nothing():
+    rows = [used(BAKERY, f"p{i:02d}", HOUR, tokens=10, usd=0.0 if i > 30 else 0.02 + i * 0.007) for i in range(40)]
+    more = (await reports_over(await ledger(rows)).figures(**OWNER, granularity="user")).data["more"]
+    assert more == {"count": 9, "tokens": 90, "cost_brl": 0.0}
 
 
 async def test_what_a_sum_of_floats_leaves_over_is_not_an_open_sum():
