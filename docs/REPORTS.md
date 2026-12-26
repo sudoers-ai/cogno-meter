@@ -58,7 +58,9 @@ An answer carries its **status**:
 2. **`reach_of` opens, and nothing else does.** `Reach.EVERYONE` shows the company and each person in it;
    `Reach.OWN` shows only the rows of `caller_id`, and refuses a question that names anybody else. No
    check, a check that raises and any other answer refuse.
-3. **`caller_id` comes from your session.** `user_id` and `person` are arguments a model writes.
+3. **`caller_id` comes from your session.** `user_id` and `person` are arguments a model writes. `None`, the
+   default of both, is the company as a whole; a blank one is `REFUSED`. A tool whose schema fills an argument
+   the model left out with `""` turns it into `None` before it asks.
 4. **Every figure names its window.** The reports about one person that are not a cut add up their whole
    history, and say so beside the window that was asked for.
 5. **A report about a person is about that person.** The summary and the breakdown by stage of somebody who

@@ -8,7 +8,8 @@ to the store as arguments, and the cut is one of a closed list before it gets th
 **Whose figures.** Every report names one company. The role check the caller hands in opens everybody's
 figures or only the caller's own; anything it does not say clearly is a refusal. Who is asking is
 ``caller_id``, which the application fills from its own session. ``user_id`` and ``person`` are arguments a
-model writes: they narrow a report, and never say who asked.
+model writes: they narrow a report, and never say who asked. ``None`` in both is the only way to ask for the
+company as a whole: a blank one is refused.
 
 **Which window.** The header of every figure names the stretch it was added up over. The reports about one
 person that are not a cut add up their whole history, because that is what the ledger answers for one
@@ -67,6 +68,9 @@ _NO_IDENTITY = ("This turn carries no identified staff member, so there is nobod
 _OWN_COSTS_ONLY = ("You can only see your own AI costs — another person's consumption is not "
                    "something this assistant discloses. Ask without naming anybody to see "
                    "your own.")
+# An argument that was filled in with nothing says a person was meant and does not say who.
+_BLANK_PERSON = ("Not available: the person asked about is blank. Give a name or a user_id, or leave both "
+                 "out.")
 # The summary and the breakdown by stage of somebody who sees everybody: no person narrows them.
 _COMPANY_ONLY = ("Not available: that report is the whole company's. For one person, ask for the dimension "
                  "'user', or for a granularity.")
@@ -218,10 +222,10 @@ class CostReports:
 
     # ── the two questions ─────────────────────────────────────────────────────────────────
     async def report(self, *, tenant_id: str, role: str, caller_id: str = "",
-                     dimension: str = "summary", period_days: int = 7, user_id: str = "",
-                     person: str = "", granularity: str = "", period: str = "", limit: int = 0,
-                     by: str = "", group: str = "", date_from: str = "", date_to: str = "",
-                     group_said: str = "") -> ReportAnswer:
+                     dimension: str = "summary", period_days: int = 7, user_id: Optional[str] = None,
+                     person: Optional[str] = None, granularity: str = "", period: str = "",
+                     limit: int = 0, by: str = "", group: str = "", date_from: str = "",
+                     date_to: str = "", group_said: str = "") -> ReportAnswer:
         """A report in text. With a ``granularity`` it is the window cut that way, and the answer has its
         figures too (:meth:`figures`); without one, ``dimension`` picks the breakdown by stage
         (``stage``), one person's profile or the largest spenders (``user``), or the summary.
@@ -251,9 +255,10 @@ class CostReports:
             return _failed(exc)
 
     async def figures(self, *, tenant_id: str, role: str, caller_id: str = "", granularity: str = "",
-                      period: str = "", period_days: int = 0, limit: int = 0, user_id: str = "",
-                      person: str = "", by: str = "", group: str = "", date_from: str = "",
-                      date_to: str = "", group_said: str = "") -> ReportAnswer:
+                      period: str = "", period_days: int = 0, limit: int = 0,
+                      user_id: Optional[str] = None, person: Optional[str] = None, by: str = "",
+                      group: str = "", date_from: str = "", date_to: str = "",
+                      group_said: str = "") -> ReportAnswer:
         """The window cut by ``granularity``, as figures in ``data`` and as their text.
 
         ``data`` is ``{"kind": "ai_cost", "currency": "BRL", "granularity", "by", "scope", "whose",
@@ -310,8 +315,8 @@ class CostReports:
         return self._ledger
 
     # ── who may see what ──────────────────────────────────────────────────────────────────
-    async def _admit(self, tenant_id: str, role: str, caller_id: str, user_id: str,
-                     person: str) -> "Union[_Scope, ReportAnswer]":
+    async def _admit(self, tenant_id: str, role: str, caller_id: str, user_id: Optional[str],
+                     person: Optional[str]) -> "Union[_Scope, ReportAnswer]":
         """The one door: whose rows this caller's report is made of, or a refusal."""
         reach = self.reach(role)
         if reach is not Reach.EVERYONE and reach is not Reach.OWN:
@@ -322,7 +327,9 @@ class CostReports:
         own = text_of(caller_id)
         if reach is Reach.OWN and not own:
             return refused(_NO_IDENTITY)
-        if not named and text_of(person):
+        if any(given is not None and not text_of(given) for given in (user_id, person)):
+            return refused(_BLANK_PERSON)
+        if not named and person is not None:
             named = await self._person_named(tenant_id, text_of(person))
         if reach is Reach.OWN:
             return _Scope(tenant_id, False, own) if named in ("", own) else refused(_OWN_COSTS_ONLY)

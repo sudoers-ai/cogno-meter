@@ -19,7 +19,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Optional
 
 from cogno_meter.ledger.breakdown import SPEND_GRANULARITIES
 from cogno_meter.ledger.checks import check_switch
@@ -48,18 +48,21 @@ _DIMENSIONS = (STAGE_DIMENSIONS | PROFILE_DIMENSIONS | DEFAULT_DIMENSIONS | froz
 
 @dataclass(frozen=True)
 class CostQuestion:
-    """The arguments of one call. All of them are a model's, and none says who is asking."""
+    """The arguments of one call. All of them are a model's, and none says who is asking.
+
+    A ``user_id`` or a ``person`` that was not given is ``None``. A blank one is refused, and is never the
+    whole company."""
 
     granularity: str = ""
     period: str = ""
     period_days: int = 0
     limit: int = 0
     dimension: str = ""
-    user_id: str = field(default="", repr=False)
+    user_id: Optional[str] = field(default=None, repr=False)
     by: str = ""
     format: str = ""
     group: str = field(default="", repr=False)
-    person: str = field(default="", repr=False)
+    person: Optional[str] = field(default=None, repr=False)
     date_from: str = ""
     date_to: str = ""
 
@@ -100,6 +103,11 @@ def _known(value: str, alphabet: "tuple[str, ...]", raw: bool) -> str:
     return "other"
 
 
+def _given(value: Any) -> Optional[str]:
+    """What was typed, trimmed, or ``None`` for an argument that was not given."""
+    return None if value is None else text_of(value)
+
+
 def _is_day(value: str) -> bool:
     return re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value) is not None
 
@@ -121,7 +129,7 @@ async def answer_cost_question(reports: CostReports, question: CostQuestion, *,
                                dimension=q.dimension, said=words)
             or (reach is Reach.OWN and not policy.own_totals_in_rooms)):
         return ToolAnswer(OK, PER_PERSON_COST_PRIVATE, ("group_per_person_refused",))
-    dimension, user_id, person = text_of(q.dimension).lower(), text_of(q.user_id), text_of(q.person)
+    dimension, user_id, person = text_of(q.dimension).lower(), _given(q.user_id), _given(q.person)
     asked, heard = as_cut(text_of(q.granularity).lower()), granularity_from_text(words)
     evidence = [f"role={role}"]
     if dimension and dimension not in _DIMENSIONS and heard is None:

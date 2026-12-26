@@ -78,6 +78,17 @@ async def test_every_argument_reaches_the_report(reports):
     assert ": 2031-05-12 → 2031-05-13 (UTC)" in await header(date_from="2031-05-12", date_to="2031-05-13")
 
 
+@pytest.mark.parametrize("argument", ["user_id", "person"])
+@pytest.mark.parametrize("blank", ["", " ", 0, []], ids=["empty", "space", "zero", "a list"])
+async def test_a_person_the_model_left_blank_is_refused_and_not_the_company(reports, argument, blank):
+    for question in ({}, {"dimension": "stage"}, {"dimension": "profile"}, {"granularity": "model"}):
+        answer = await ask(reports, **question, **{argument: blank})
+        assert answer.text.startswith("Not available: the person asked about is blank."), question
+        assert "580" not in answer.text
+    assert (CostQuestion().user_id, CostQuestion().person) == (None, None)
+    assert "**Total**: 580" in (await ask(reports, user_id=None, person=None)).text
+
+
 # ── which cut ─────────────────────────────────────────────────────────────────────────────
 @pytest.mark.parametrize("said, question, cut, decided", [
     ("", {}, "day", "default"), ("", {"granularity": "Persona"}, "persona", "executor"),

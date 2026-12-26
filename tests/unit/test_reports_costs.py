@@ -200,6 +200,28 @@ async def test_a_name_nobody_has_is_not_the_whole_company(reports):
                                    "the user_id.")
 
 
+BLANKS = {"empty": "", "spaces": "  ", "a hard space": "\xa0", "zero": 0, "false": False, "a list": []}
+
+
+@pytest.mark.parametrize("blank", BLANKS.values(), ids=BLANKS)
+@pytest.mark.parametrize("argument", ["user_id", "person"])
+@pytest.mark.parametrize("who", [OWNER, CLERK], ids=["owner", "clerk"])
+async def test_a_blank_person_is_refused_and_is_not_the_whole_company(reports, who, argument, blank):
+    calls = [reports.figures(**who, **{argument: blank})]
+    calls += [reports.report(**who, **{argument: blank}, dimension=dimension) for dimension in TEXT_REPORTS]
+    for call in calls:
+        answer = await call
+        assert (answer.status, answer.data) == (REFUSED, None)
+        assert answer.text == ("Not available: the person asked about is blank. Give a name or a user_id, or "
+                               "leave both out.")
+
+
+async def test_nobody_named_is_the_whole_company_and_is_said_with_none(reports):
+    given = await reports.figures(**OWNER, user_id=None, person=None)
+    assert given == await reports.figures(**OWNER)
+    assert (given.data["scope"], given.data["total"]["tokens"]) == ("tenant", 580)
+
+
 async def test_a_person_with_no_id_is_not_the_whole_company():
     reports = reports_over(await ledger(), people=People(extra=[person(BAKERY, " ", "Ghost"),
                                                                 person(BAKERY, "", "Ghost")]))
@@ -586,7 +608,7 @@ async def test_a_report_with_a_cut_hands_every_argument_on(reports, monkeypatch)
     await reports.report(**every)
     await reports.report(**OWNER, granularity="day")
     assert handed == [every, {**dict.fromkeys(every, ""), **OWNER, "granularity": "day", "period_days": 7,
-                              "limit": 0}]
+                              "limit": 0, "user_id": None, "person": None}]
 
 
 def test_the_names_of_a_report_are_closed_unless_opened():
