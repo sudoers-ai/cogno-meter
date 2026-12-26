@@ -114,9 +114,10 @@ class LedgerRules:
     #: ``True`` prices a modality nobody listed at zero instead of refusing it. Unsafe: a new kind of
     #: paid call is then recorded as free, and no ceiling and no bill ever sees it.
     unknown_modality_is_free: bool = False
-    #: ``True`` takes every amount, company, period and window as it is given. Unsafe: one NaN makes
-    #: every total it enters NaN, a ceiling compared with NaN never closes, and a blank company
-    #: is written and read like a real one.
+    #: ``True`` takes every company, period and window as it is given, and an amount of any size.
+    #: Unsafe: a blank company is written and read like a real one, and an instant in milliseconds is
+    #: a row no window finds. An amount that is no amount (NaN, infinite, below zero, not a number) is
+    #: refused all the same: one of them spoils every total it enters.
     unchecked: bool = False
 
     def __post_init__(self) -> None:

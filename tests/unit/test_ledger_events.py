@@ -127,11 +127,23 @@ def test_a_stage_nobody_measured_is_skipped():
     assert got.total_tokens == 3
 
 
-def test_taken_as_given_a_negative_count_goes_through():
-    ((got,),) = rows_of(turn(call(tokens_in=-10, tokens_out=4)), rules=AS_GIVEN)
-    assert got.total_tokens == -6
-    assert usage_from_context(turn(call(tokens_in=-10)), embedding_model="v",
-                              rules=AS_GIVEN)[0].tokens_in == -10
+NO_AMOUNT = pytest.mark.parametrize("bad, code", [
+    (-10, "negative"), (math.nan, "not_finite"), (math.inf, "not_finite"), (True, "not_a_number"),
+    ("7", "not_a_number")], ids=["negative", "nan", "inf", "true", "text"])
+
+
+@NO_AMOUNT
+@pytest.mark.parametrize("column", ["tokens_in", "tokens_out", "embedding_tokens"])
+def test_taken_as_given_a_count_is_still_a_count(column, bad, code):
+    for rules in (RULES, AS_GIVEN):
+        assert refused(rows_of, turn(call(**{column: bad})), rules=rules) == (code, column)
+        assert refused(usage_from_context, turn(call(**{column: bad})), embedding_model="v",
+                       rules=rules) == (code, column)
+
+
+def test_taken_as_given_a_count_can_be_any_size():
+    ((got,),) = rows_of(turn(call(tokens_in=2 ** 60, tokens_out=0.5)), rules=AS_GIVEN)
+    assert got.total_tokens == 2 ** 60 + 0.5
 
 
 # ── the row ───────────────────────────────────────────────────────────────────────────────
@@ -204,12 +216,25 @@ def test_free_is_a_decision_by_name_or_the_named_shortcut():
     assert price_event(row(modality="video"), BOOK, anything) == 0.0
 
 
-def test_a_price_that_is_no_amount_is_refused():
-    broken = PriceBook.from_mapping({"llm": {"cloud:big": {"input": math.nan, "output": 1.0}}})
-    assert refused(price_event, row(), broken, RULES) == ("not_finite", "provider_cost_usd")
-    assert math.isnan(price_event(row(), broken, AS_GIVEN))
-    refund = PriceBook.from_mapping({"llm": {"cloud:big": {"input": -3.0, "output": 0.0}}})
-    assert refused(price_event, row(), refund, RULES) == ("negative", "provider_cost_usd")
+@pytest.mark.parametrize("rate, code", [(math.nan, "not_finite"), (-3.0, "negative")],
+                         ids=["nan", "refund"])
+def test_a_price_that_is_no_amount_is_refused(rate, code):
+    """No book is built with such a rate, and the rates of one that was are a plain dict."""
+    with pytest.raises(ValueError):
+        PriceBook.from_mapping({"llm": {"cloud:big": {"input": rate, "output": 0.0}}})
+    spoiled = PriceBook.from_mapping({"llm": {"cloud:big": {"input": 1.0, "output": 0.0}}})
+    spoiled.rates["llm"]["cloud:big"]["input"] = rate
+    for rules in (RULES, AS_GIVEN):
+        assert refused(price_event, row(), spoiled, rules) == (code, "provider_cost_usd")
+        assert refused(rows_of, turn(call(tokens_in=1)), rules=rules, book=spoiled) == (
+            code, "provider_cost_usd")
+
+
+@NO_AMOUNT
+@pytest.mark.parametrize("column", ["tokens_in", "total_tokens", "chars", "audio_minutes"])
+def test_a_row_taken_as_given_is_priced_by_real_counts(column, bad, code):
+    for rules in (RULES, AS_GIVEN):
+        assert refused(price_event, row(**{column: bad}), BOOK, rules) == (code, column)
 
 
 def test_a_call_with_its_own_price_cannot_bring_a_negative_one():
@@ -217,6 +242,9 @@ def test_a_call_with_its_own_price_cannot_bring_a_negative_one():
     assert refused(price_event, minus, BOOK, RULES) == ("negative", "provider_cost_usd")
     assert price_event(minus, BOOK, AS_GIVEN) == 0.0
     assert price_event(row(modality="tool_call", provider_cost_usd=None), BOOK, AS_GIVEN) == 0.0
+    for bad in (math.nan, math.inf, True):
+        paid = row(modality="tool_call", provider_cost_usd=bad)
+        assert refused(price_event, paid, BOOK, AS_GIVEN)[1] == "provider_cost_usd"
 
 
 # ── the conversion ────────────────────────────────────────────────────────────────────────
@@ -231,8 +259,9 @@ def test_a_row_converts_at_its_own_rate_and_only_then_at_the_named_one():
     ({"fx_usd_brl": -5.0}, "fx_usd_brl"), ({"provider_cost_usd": True}, "provider_cost_usd")],
     ids=["nan-cost", "nan-rate", "negative-rate", "true-cost"])
 def test_a_row_that_would_spoil_the_sum_is_refused_on_the_way_out_too(changes, field):
-    assert refused(brl, row(**changes), RULES)[1] == field
-    brl(row(**changes), AS_GIVEN)                                    # as given: no refusal
+    for rules in (RULES, AS_GIVEN):
+        assert refused(brl, row(**changes), rules)[1] == field
+    assert brl(row(provider_cost_usd=2e6, fx_usd_brl=2.0), AS_GIVEN) == 4e6    # any size, as given
 
 
 # ── filing under the platform ─────────────────────────────────────────────────────────────

@@ -41,6 +41,12 @@ def check_number(value: Any, field: str, *, most: float) -> None:
         raise LedgerRefused("too_large", field)
 
 
+def check_summable(value: Any, field: str) -> None:
+    """What no ledger adds up or charges, the unchecked one included: an amount that is not a finite
+    number of zero or more. It has no upper limit, and a fraction of a token is taken."""
+    check_number(value, field, most=math.inf)
+
+
 def check_count(value: Any, field: str, *, most: int = MAX_COUNT) -> None:
     """A whole number in ``[0, most]``."""
     if isinstance(value, float) and math.isfinite(value):

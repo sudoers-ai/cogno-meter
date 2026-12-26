@@ -477,21 +477,40 @@ async def test_a_turn_with_no_period_is_not_written():
 
 
 async def test_a_book_that_prices_with_no_number_writes_nothing():
-    broken = PriceBook.from_mapping({"llm": {"cloud:big": {"input": math.nan, "output": 0.0}}})
-    books = Books(book=broken)
-    assert await arefused(books.meter.record_turn(US, turn())) == (
-        "not_finite", "provider_cost_usd")
-    assert await arefused(books.meter.record_events([row()], tenant_id=US)) == (
-        "not_finite", "provider_cost_usd")
+    broken = PriceBook.from_mapping({"llm": {"cloud:big": {"input": 1.0, "output": 0.0}}})
+    broken.rates["llm"]["cloud:big"]["input"] = math.nan                   # after it was checked
+    for books in (Books(book=broken), Books(book=broken, rules=AS_GIVEN)):
+        assert await arefused(books.meter.record_turn(US, turn())) == (
+            "not_finite", "provider_cost_usd")
+        assert await arefused(books.meter.record_events([row()], tenant_id=US)) == (
+            "not_finite", "provider_cost_usd")
+        assert await books.empty()
+
+
+@pytest.mark.parametrize("bad", [-1_000_000, math.nan, math.inf, True],
+                         ids=["negative", "nan", "inf", "true"])
+async def test_taken_as_given_what_is_no_amount_is_never_added(bad):
+    books = Books(rules=AS_GIVEN)
+    assert (await arefused(books.meter.record_turn(US, turn(call(tokens_in=bad)))))[1] == "tokens_in"
+    assert (await arefused(books.meter.record_events(
+        [row(), row(total_tokens=bad)], tenant_id=US)))[1] == "total_tokens"
     assert await books.empty()
 
 
-async def test_taken_as_given_amounts_go_in_as_they_are():
-    books = Books(rules=AS_GIVEN, fx=Rate(-2.0))
-    await books.meter.record_turn(US, turn(call(tokens_in=-1_000_000)), started_at=-5.0)
-    assert await books.total() == (-1_000_000, -1.0, 2.0)
-    await books.meter.record_events([row(period="", tokens_in=-3, total_tokens=-3)], tenant_id=US)
-    assert (await books.total())[0] == -1_000_003                           # the blank period's
+@pytest.mark.parametrize("bad", [-2.0, math.nan, math.inf, True], ids=["negative", "nan", "inf", "true"])
+async def test_taken_as_given_a_rate_that_is_none_converts_nothing(bad, caplog):
+    books = Books(rules=AS_GIVEN, fx=Rate(bad))
+    await books.meter.record_turn(US, turn())
+    tokens, usd, brl_ = await books.total()
+    assert (tokens, usd) == (1_000_000, 1.0) and brl_ == usd * AS_GIVEN.unstamped_rate
+    assert "event=ledger_rate_refused" in caplog.text
+
+
+async def test_taken_as_given_the_company_the_period_and_the_instant_go_in():
+    books = Books(rules=AS_GIVEN)
+    await books.meter.record_turn(US, turn(call(tokens_in=1_000_000)), started_at=-5.0)
+    await books.meter.record_events([row(period="", tokens_in=3, total_tokens=3)], tenant_id=US)
+    assert (await books.total())[0] == 1_000_003                            # the blank period's
     blank = Books(rules=AS_GIVEN, period_fn=lambda: "")
     await blank.meter.record_turn("", turn())
     assert (await blank.total("", ""))[0] == 1_000_000

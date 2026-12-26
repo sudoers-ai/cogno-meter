@@ -7,6 +7,7 @@ one ONCE, and knows how to file a row the platform pays for. Nothing here writes
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Any, Iterable, Optional, Protocol, Sequence
 
@@ -18,6 +19,7 @@ from cogno_meter.ledger.checks import (
     check_count,
     check_number,
     check_period,
+    check_summable,
     check_text,
 )
 from cogno_meter.ledger.errors import LedgerRefused
@@ -105,6 +107,14 @@ def check_amounts(event: Any) -> None:
         check_number(event.created_at, "created_at", most=MAX_INSTANT)
 
 
+def check_summed(event: Any) -> None:
+    """The columns a sum is made of, by the rule even an unchecked ledger keeps."""
+    for column in ("tokens_in", "tokens_out", "total_tokens", "provider_cost_usd"):
+        check_summable(getattr(event, column), column)
+    if event.fx_usd_brl is not None:
+        check_summable(event.fx_usd_brl, "fx_usd_brl")
+
+
 def check_event(event: Any) -> None:
     """:func:`check_amounts`, and a row that belongs to no company, to no period, or whose stage or
     model is not text."""
@@ -115,9 +125,14 @@ def check_event(event: Any) -> None:
     check_amounts(event)
 
 
-def _check_call(call: Any) -> None:
+def _check_call(call: Any, rules: LedgerRules) -> None:
     """Refuse a stage's metrics when what they say was spent is not a count, or names no model a
-    price could be looked up by."""
+    price could be looked up by. An unchecked ledger still refuses an amount that is none."""
+    if rules.unchecked is True:
+        for column in ("tokens_in", "tokens_out", "embedding_tokens"):
+            if getattr(call, column) is not None:
+                check_summable(getattr(call, column), column)
+        return
     check_text(call.model or "", "model")
     counted = [(column, getattr(call, column))
                for column in ("tokens_in", "tokens_out", "embedding_tokens")]
@@ -138,10 +153,10 @@ def brl(event: Any, rules: LedgerRules) -> float:
 
     A row with no rate converts at ``rules.unstamped_rate``. A row whose cost or rate is not a real
     amount is refused: the sum it would enter is somebody's money."""
-    if rules.unchecked is not True:
-        check_number(event.provider_cost_usd, "provider_cost_usd", most=MAX_AMOUNT)
-        if event.fx_usd_brl is not None:
-            check_number(event.fx_usd_brl, "fx_usd_brl", most=MAX_RATE)
+    checked = rules.unchecked is not True
+    check_number(event.provider_cost_usd, "provider_cost_usd", most=MAX_AMOUNT if checked else math.inf)
+    if event.fx_usd_brl is not None:
+        check_number(event.fx_usd_brl, "fx_usd_brl", most=MAX_RATE if checked else math.inf)
     return event.provider_cost_usd * (event.fx_usd_brl or rules.unstamped_rate)
 
 
@@ -149,6 +164,14 @@ def _cached(call: Any) -> int:
     """The prompt tokens the provider served from its cache. 0 = none, or nobody said; the price
     book then charges the full rate, so not knowing never makes a call cheaper."""
     return max(0, int(getattr(call, "cached_tokens", 0) or 0))
+
+
+def _priced(rec: UsageRecord, book: PriceBook, rules: LedgerRules) -> float:
+    """What the book asks for one call. A book checks its rates when it is built, and holds them in a
+    plain dict: one that was spoiled later refuses the row instead of pricing it."""
+    cost = book.usage_cost_usd(rec)
+    check_number(cost, "provider_cost_usd", most=math.inf if rules.unchecked is True else MAX_AMOUNT)
+    return cost
 
 
 def usage_from_context(ctx: MeteredTurn, *, embedding_model: str,
@@ -159,8 +182,7 @@ def usage_from_context(ctx: MeteredTurn, *, embedding_model: str,
     embedder's name is not in the metrics, so it is asked for."""
     records: "list[UsageRecord]" = []
     for m in ctx.stage_metrics:
-        if rules.unchecked is not True:
-            _check_call(m)
+        _check_call(m, rules)
         if m.tokens_in or m.tokens_out:
             records.append(UsageRecord(Modality.LLM, m.model or "unknown",
                                        tokens_in=m.tokens_in, tokens_out=m.tokens_out,
@@ -190,8 +212,7 @@ def rows_of_calls(calls: "Iterable[Any]", *, tenant_id: str, period: str, book: 
     """:func:`events_by_stage` over the calls themselves."""
     by_stage: "list[list[UsageEvent]]" = []
     for m in calls:
-        if rules.unchecked is not True:
-            _check_call(m)
+        _check_call(m, rules)
         events: "list[UsageEvent]" = []
         stage = m.stage or "unknown"
         if m.tokens_in or m.tokens_out:
@@ -202,14 +223,14 @@ def rows_of_calls(calls: "Iterable[Any]", *, tenant_id: str, period: str, book: 
                 tenant_id=tenant_id, period=period, stage=stage, model=rec.model,
                 modality="llm", tokens_in=m.tokens_in, tokens_out=m.tokens_out,
                 cached_tokens=cached, total_tokens=m.tokens_in + m.tokens_out,
-                provider_cost_usd=book.usage_cost_usd(rec), identity_id=identity_id,
+                provider_cost_usd=_priced(rec, book, rules), identity_id=identity_id,
                 session_id=session_id, is_lean=is_lean))
         if m.embedding_tokens:
             rec = UsageRecord(Modality.EMBEDDING, embedding_model, tokens_in=m.embedding_tokens)
             events.append(UsageEvent(
                 tenant_id=tenant_id, period=period, stage=stage, model=embedding_model,
                 modality="embedding", tokens_in=m.embedding_tokens, tokens_out=0,
-                total_tokens=m.embedding_tokens, provider_cost_usd=book.usage_cost_usd(rec),
+                total_tokens=m.embedding_tokens, provider_cost_usd=_priced(rec, book, rules),
                 identity_id=identity_id, session_id=session_id, is_lean=is_lean))
         by_stage.append(events)
     return by_stage
@@ -231,9 +252,12 @@ def price_event(event: UsageEvent, book: PriceBook, rules: LedgerRules) -> float
     One place, so a new producer cannot forget to price what it spent. A modality nobody described
     is refused rather than priced at zero: zero is a claim about money, and it hides the call from
     the ceiling and from the bill. ``rules.free_modalities`` names the ones that really are free."""
-    checked = rules.unchecked is not True
-    if checked:
+    if rules.unchecked is not True:
         check_amounts(event)
+    else:
+        for column in ("tokens_in", "tokens_out", "total_tokens", "chars", "audio_minutes"):
+            if getattr(event, column) is not None:
+                check_summable(getattr(event, column), column)
     modality = event.modality.lower() if isinstance(event.modality, str) else ""
     if modality == "llm":
         rec = UsageRecord(Modality.LLM, event.model, tokens_in=event.tokens_in,
@@ -245,16 +269,21 @@ def price_event(event: UsageEvent, book: PriceBook, rules: LedgerRules) -> float
                           chars=event.chars, minutes=event.audio_minutes)
     elif modality == PAID_CALL_MODALITY:
         # The book meters tokens and this has none: the producer's price is the price.
-        return max(0.0, float(event.provider_cost_usd or 0.0))
+        # Only an unchecked ledger gets here with none, or with one below zero: neither costs anything.
+        price = event.provider_cost_usd or 0.0
+        try:
+            check_summable(price, "provider_cost_usd")
+        except LedgerRefused as refused:
+            if refused.code != "negative":
+                raise
+            return 0.0
+        return float(price)
     elif (modality == MESSAGE_MODALITY or modality in rules.free_modalities
             or rules.unknown_modality_is_free is True):
         return 0.0
     else:
         raise LedgerRefused("unknown_modality", "modality")
-    cost = book.usage_cost_usd(rec)
-    if checked:                                  # a price book can hold a rate that is no number
-        check_number(cost, "provider_cost_usd", most=MAX_AMOUNT)
-    return cost
+    return _priced(rec, book, rules)
 
 
 def absorbed_by_platform(events: "Iterable[UsageEvent]", *,

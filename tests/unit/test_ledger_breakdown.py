@@ -186,8 +186,13 @@ def test_a_row_with_no_instant_still_counts():
 
 def test_taken_as_given_the_rows_and_the_limit_go_in():
     given = LedgerRules(unstamped_rate=1.0, unchecked=True)
-    got = breakdown_events([row(-3), row(-4, model="m2")], "model", rules=given, limit=True)
-    assert (got.tokens, got.group_count, len(got.groups)) == (-7, 2, 1)
+    got = breakdown_events([row(0.5), row(4, model="m2", created_at=-1.0)], "model", rules=given,
+                           limit=True)
+    assert (got.tokens, got.group_count, len(got.groups)) == (4.5, 2, 1)
+    for bad in (-3, math.nan, True):
+        with pytest.raises(LedgerRefused) as caught:
+            breakdown_events([row(3), row(bad)], "model", rules=given, limit=5)
+        assert caught.value.field == "total_tokens"
 
 
 def test_what_a_line_does_not_say_is_zero_and_not_counted():

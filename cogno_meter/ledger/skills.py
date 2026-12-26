@@ -32,6 +32,7 @@ from cogno_meter.ledger.checks import (
     check_instant,
     check_number,
     check_period,
+    check_summable,
 )
 from cogno_meter.ledger.errors import LedgerRefused
 from cogno_meter.ledger.events import brl
@@ -142,6 +143,8 @@ def skill_cost_breakdown(events: "Iterable[Any]", *, tenant_id: str, rules: Ledg
         if checked:
             check_count(e.total_tokens, "total_tokens")
             check_number(e.created_at or 0.0, "created_at", most=MAX_INSTANT)
+        else:
+            check_summable(e.total_tokens, "total_tokens")
         tokens = int(e.total_tokens)
         cost = brl(e, rules)
         total_tokens += tokens

@@ -40,11 +40,12 @@ from cogno_meter.ledger.checks import (
     check_number,
     check_period,
     check_positive,
+    check_summable,
     check_switch,
     names,
 )
 from cogno_meter.ledger.errors import LedgerRefused
-from cogno_meter.ledger.events import UsageEvent, brl, check_event
+from cogno_meter.ledger.events import UsageEvent, brl, check_event, check_summed
 from cogno_meter.ledger.rules import LedgerRules
 
 if TYPE_CHECKING:
@@ -124,7 +125,7 @@ class _Total:
 class InMemoryUsageStore:
     """A dict-backed :class:`UsageStore`.
 
-    ``unchecked=True`` adds whatever it is given — see :class:`LedgerRules`."""
+    ``unchecked=True`` takes any company, period and size of amount — see :class:`LedgerRules`."""
 
     def __init__(self, *, unchecked: bool = False) -> None:
         check_switch(unchecked, "unchecked")
@@ -138,6 +139,10 @@ class InMemoryUsageStore:
             check_count(billable_tokens, "billable_tokens", most=MAX_TOTAL)
             check_number(provider_cost_usd, "provider_cost_usd", most=MAX_TOTAL_AMOUNT)
             check_number(provider_cost_brl, "provider_cost_brl", most=MAX_TOTAL_AMOUNT)
+        for value, field in ((billable_tokens, "billable_tokens"),
+                             (provider_cost_usd, "provider_cost_usd"),
+                             (provider_cost_brl, "provider_cost_brl")):
+            check_summable(value, field)
         led = self._by_key.setdefault(key, _Total())
         led.billable_tokens += billable_tokens
         led.provider_cost_usd += provider_cost_usd
@@ -268,9 +273,8 @@ class InMemoryUsageEventStore:
     async def record_many(self, events: "Sequence[UsageEvent]") -> None:
         rows = list(events)
         now = self._clock()
-        if self._checked:
-            for e in rows:
-                check_event(e)
+        for e in rows:
+            (check_event if self._checked else check_summed)(e)
         for e in rows:
             if not e.created_at:
                 e.created_at = now
@@ -285,7 +289,8 @@ class InMemoryUsageEventStore:
                 check_period(period)
             if since is not None:
                 check_instant(since, "since")
-        return (e for e in self._events
+        return self._summable(
+                e for e in self._events
                 if e.tenant_id == tenant_id and (period is None or e.period == period)
                 and (since is None or not (e.created_at or 0) < since))
 
@@ -299,10 +304,19 @@ class InMemoryUsageEventStore:
             check_identity(identity_id)
             check_positive(window_s, "window_s", most=_MAX_WINDOW_S)
         cutoff = self._clock() - window_s
-        return (e for e in self._events
+        return self._summable(
+                e for e in self._events
                 if e.created_at >= cutoff and e.stage not in self._rules.stages.maintenance
                 and (tenant_id is None or e.tenant_id == tenant_id)
                 and (identity_id is None or e.identity_id == identity_id))
+
+    def _summable(self, rows: "Iterator[UsageEvent]") -> "Iterator[UsageEvent]":
+        """``rows``, asked again on the way out where the ledger holds the events themselves: one of
+        them can have been changed since it was recorded."""
+        for e in rows:
+            if not self._checked:
+                check_summed(e)
+            yield e
 
     # ── reads ─────────────────────────────────────────────────────────────────────────────
     async def by_stage(self, tenant_id: str, *, period: Optional[str] = None,

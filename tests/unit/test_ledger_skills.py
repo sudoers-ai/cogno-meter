@@ -140,10 +140,14 @@ def test_a_row_that_is_no_amount_is_refused(wrong):
 
 def test_taken_as_given_the_row_goes_in():
     given = LedgerRules(unstamped_rate=2.0, unchecked=True)
-    got = skill_cost_breakdown([row(-4)], tenant_id="bakery-one", rules=given)
-    assert got.total_tokens == -4
-    assert skill_cost_breakdown([row(-4, tenant_id="")], tenant_id="", period="",
+    got = skill_cost_breakdown([row(4, created_at=-1.0)], tenant_id="bakery-one", rules=given)
+    assert got.total_tokens == 4
+    assert skill_cost_breakdown([row(4, tenant_id="")], tenant_id="", period="",
                                 rules=given).total_tokens == 0
+    for bad in (-4, math.nan, True):
+        with pytest.raises(LedgerRefused) as caught:
+            skill_cost_breakdown([row(4), row(bad)], tenant_id="bakery-one", rules=given)
+        assert caught.value.field == "total_tokens"
 
 
 # ── offered against used ──────────────────────────────────────────────────────────────────

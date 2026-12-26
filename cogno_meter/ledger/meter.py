@@ -451,11 +451,13 @@ class Meter:
         record: the usage is written and converts at the rate named for that case."""
         if self._fx is None:
             return None
-        if not self._checked:
-            return float(await self._fx.today() or 0.0) or None
         try:
             rate = await self._fx.today()
+            if rate and not self._checked and not isinstance(rate, bool):
+                rate = float(rate)
         except Exception as exc:                       # noqa: BLE001
+            if not self._checked:
+                raise
             logger.warning("event=ledger_rate_unavailable error=%s", type(exc).__name__)
             return None
         if not rate:
@@ -463,7 +465,7 @@ class Meter:
         if isinstance(rate, Decimal):
             rate = float(rate)
         try:
-            check_positive(rate, "fx", most=MAX_RATE)
+            check_positive(rate, "fx", most=MAX_RATE if self._checked else math.inf)
         except LedgerRefused as refused:
             logger.warning("event=ledger_rate_refused reason=%s", refused.code)
             return None

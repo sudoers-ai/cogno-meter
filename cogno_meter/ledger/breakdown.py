@@ -11,7 +11,7 @@ from dataclasses import dataclass, replace
 from datetime import date, datetime
 from typing import Any, Callable, Optional, Sequence
 
-from cogno_meter.ledger.checks import MAX_INSTANT, check_count, check_number
+from cogno_meter.ledger.checks import MAX_INSTANT, check_count, check_number, check_summable
 from cogno_meter.ledger.errors import LedgerRefused
 from cogno_meter.ledger.events import brl
 from cogno_meter.ledger.rules import LedgerRules, RoomRules
@@ -183,6 +183,8 @@ def breakdown_events(events: "Sequence[Any]", granularity: str, *, rules: Ledger
         if checked:
             check_count(e.total_tokens, "total_tokens")
             check_number(e.created_at or 0.0, "created_at", most=MAX_INSTANT)
+        else:
+            check_summable(e.total_tokens, "total_tokens")
         cost = brl(e, rules)
         at = float(e.created_at or 0.0)
         all_tokens.append(e.total_tokens)

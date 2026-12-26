@@ -93,7 +93,11 @@ async def test_a_total_never_takes_what_is_no_amount(wrong, field):
     good = dict(scope="bakery-one", period=MONTH, billable_tokens=1, provider_cost_usd=0.1)
     assert (await refused(store.add(**{**good, **wrong})))[1] == field
     assert await store.total("bakery-one", MONTH) == 0
-    await loose.add(**{**good, **wrong})                                   # as given: it goes in
+    if field in ("scope", "period") or wrong.get("billable_tokens") == 2 ** 53 + 1:
+        await loose.add(**{**good, **wrong})                               # as given: it goes in
+    else:                                                                  # what is no amount does not
+        assert (await refused(loose.add(**{**good, **wrong})))[1] == field
+        assert await loose.provider_cost_brl("bakery-one", MONTH) == 0
 
 
 async def test_totals_of_nobody_are_not_zero_they_are_refused():
@@ -116,8 +120,19 @@ async def test_one_bad_row_writes_none_of_them():
     good, bad = row(), row(total_tokens=math.nan)
     assert await refused(store.record_many([good, bad])) == ("not_finite", "total_tokens")
     assert await store.by_stage("bakery-one") == []
-    loose = await ledger(row(), row(total_tokens=-7), rules=AS_GIVEN)
-    assert (await loose.by_stage("bakery-one"))[0].total_tokens == 3
+    loose = await ledger(rules=AS_GIVEN)
+    for spoiled in (row(total_tokens=-7), row(provider_cost_usd=math.nan), row(fx_usd_brl=-1.0)):
+        assert (await refused(loose.record_many([row(), spoiled])))[0] in ("negative", "not_finite")
+    assert await loose.by_stage("bakery-one") == []
+
+
+async def test_taken_as_given_an_event_changed_after_it_was_written_spoils_no_sum():
+    held = row()
+    store = await ledger(row(), held, rules=AS_GIVEN)
+    held.provider_cost_usd = math.nan                  # the ledger holds the event itself
+    for ask in (store.tenant_spend("bakery-one"), store.by_stage("bakery-one"),
+                store.daily_spend_brl(tenant_id="bakery-one")):
+        assert await refused(ask) == ("not_finite", "provider_cost_usd")
 
 
 async def test_a_row_with_no_instant_takes_the_clock():
