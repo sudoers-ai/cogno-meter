@@ -27,7 +27,10 @@ class Subscription:
     plan_id: str
     name: str = ""                    # the plan's display name, as the catalog said it
     status: str = "inactive"          # active | inactive | canceled | past_due
-    monthly_token_limit: int = 0
+    # What this customer was sold, per period. ``0`` is a term like any other: no monthly quota. ``None``
+    # is an allowance nobody stated, and a subscription that states nothing is not an unlimited one:
+    # whoever reads the row takes the plan's, or refuses.
+    monthly_token_limit: Optional[int] = None
     overage_price: float = 0.0
     price_brl: float = 0.0            # what was really charged for the period (plan currency)
     expires_at: str = ""              # ISO timestamp or "" (no expiry)

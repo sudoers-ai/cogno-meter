@@ -50,6 +50,10 @@
 
 ### Changed
 
+- **`Subscription.monthly_token_limit` defaults to `None`, and no longer to `0`.** `0` is read as "no
+  monthly quota", so a subscription that declared nothing was an unlimited one. `None` is an allowance
+  nobody stated: `evaluate_budget` refuses it, and a gate of your own takes the plan's. A durable store
+  needs a column that can hold NULL, with no default of `0`.
 - **A damaged number no longer decides a limit or a charge.** NaN, an infinity, a negative, a boolean and
   numeric text raise `ValueError`, naming the field, in `evaluate_budget`, `compute_bill`, `meter`,
   `PriceBook` (when it is built), its per-record costs and token counts, and `create_invoice_item`.

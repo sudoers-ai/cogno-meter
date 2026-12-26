@@ -316,6 +316,11 @@ limit", so none is ever made up: when the plan is unknown, the customer has no t
 `default_plan_id` is not in the catalog either, `apply_billing_event` raises `ValueError` and writes
 nothing. Put the default plan there.
 
+**An allowance nobody stated is not zero.** `Subscription.monthly_token_limit` is `None` until somebody
+states it. `0` says that this customer has no monthly quota; `None` says nothing, so take the plan's
+allowance in its place. `evaluate_budget` raises `ValueError` for it, and does not take it for "no limit".
+Your column has to keep the two apart: let it hold NULL, and give it no default of `0`.
+
 **The unsafe option.** `zero_limits_for_unknown_plan=True` writes an unknown plan with limits of `0`,
 which `evaluate_budget` reads as unlimited usage. Pass it only if you never read limits from the row.
 Nothing turns off the question to the provider.
