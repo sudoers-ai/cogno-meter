@@ -79,8 +79,29 @@
   - Money nobody can vouch for is reported under `unsettled` on every run: a claim with no known charge behind
     it, and a debt whose subscription was deleted (`ContractGone`).
   - `top_group_spend` ranks the group rooms that cost the most.
-- **`docs/GUARD.md`**, the contract of the guard.
-- **`LOGGING.md`** lists the events of the ledger and of the guard, and tests compare the lists with the code.
+- **The reports** (`cogno_meter.reports`): what a company spent, and what each person in it did, told to
+  whoever may know it. They read the ledger's store and answer in text and in figures.
+  - `CostReports` cuts a window by day, conversation, person, room, model or persona, and reports by stage, by
+    largest spender and by one person. Every report names ONE company, and whose figures a role sees is a
+    check the caller hands in: only a clear answer of it opens anything.
+  - A report asked for about a person is about that person, or is refused. `None` is the company as a whole; a
+    blank `user_id` or `person` is refused.
+  - So is one asked for about a group or about some days: a report that cannot be narrowed to them says so, and
+    never answers with the whole company's.
+  - A read that failed has the status `UNREAD` and no figures, never a zero. So has a cut whose lines cannot
+    make its total, after a second reading: a turn may be written in the middle of the first.
+  - What is left out is said: the lines past the limit (`more`) and the parts of a line past it
+    (`series_more`), each with what they add up to. A window ends today, so a month that is running has no
+    line for the days to come.
+  - `answer_cost_question` turns the arguments of a language model's cost tool into one report. The person's
+    own words win over the model's argument, and what one person spent is not said in a shared room.
+  - `TrailReports` reads an audit trail back with the kind of each party and the listed fields of the detail;
+    ids and whole details need `OpenView`. Only an empty page is the end of a trail.
+  - `redact_secrets` masks what a key introduces, in JSON inside JSON too, the password of an address, a
+    bearer token and a PEM block, at a cost in proportion to the length of the text.
+- **`docs/GUARD.md`** and **`docs/REPORTS.md`**, the contracts of the guard and of the reports.
+- **`LOGGING.md`** lists the events of the ledger, of the guard and of the reports, and tests compare the
+  lists with the code.
 
 ### Changed
 

@@ -6,6 +6,7 @@
 
 - the **ledger** of what was used — one priced row for each call, one total for each company and period;
 - the **guard** — whether a turn may run, and the excess of a closed period charged once;
+- the **reports** — what a company and each person in it spent, told to whoever may know it;
 - the customer's **subscription** — its shape, its store port, whether it is live, and what a payment provider's event does to it;
 - the **exchange rate** of the day the usage happened;
 - the **gateway** to the payment provider.
@@ -257,6 +258,44 @@ asyncio.run(main())
 The whole contract, with the table of options and the rules of an overage charge, is in
 [`docs/GUARD.md`](docs/GUARD.md).
 
+## The reports
+
+`cogno_meter.reports` answers what one company spent, and what each person in it did, to a role that may
+see it. A read that failed is said as such, and never as zero.
+
+```python
+import asyncio
+import time
+
+from cogno_meter.ledger import InMemoryUsageEventStore, LedgerRules, UsageEvent
+from cogno_meter.reports import CostReports, reach_of_roles
+
+rules = LedgerRules(unstamped_rate=5.0)
+ledger = InMemoryUsageEventStore(rules)
+reports = CostReports(ledger, rules=rules, tz_name="America/Sao_Paulo",
+                      reach_of=reach_of_roles(everyone={"owner"}, own={"clerk"}))
+
+
+async def main():
+    now = time.time()
+    await ledger.record_many([UsageEvent(
+        tenant_id="bakery-one", period=time.strftime("%Y-%m", time.gmtime(now)), stage="answer",
+        model="small", modality="llm", tokens_in=900, tokens_out=100, total_tokens=1000,
+        provider_cost_usd=0.02, identity_id="rosa", created_at=now - 1, persona_id="coach")])
+    answer = await reports.figures(tenant_id="bakery-one", role="owner", granularity="persona")
+    print(answer.text.splitlines()[-1])                      # - coach: 1,000 tokens | R$ 0.1000
+    print(answer.data["total"]["tokens"])                    # 1000
+    for role, named in (("guest", None), ("clerk", "ivo"), ("owner", "")):
+        answer = await reports.figures(tenant_id="bakery-one", role=role, caller_id="rosa", user_id=named)
+        assert answer.status == "refused" and answer.data is None
+
+
+asyncio.run(main())
+```
+
+The options that loosen it, the cost tool of a language model and the audit trail are in
+[`docs/REPORTS.md`](docs/REPORTS.md).
+
 ## Boundary
 
 | Concern | Owner |
@@ -268,8 +307,10 @@ The whole contract, with the table of options and the rules of an overage charge
 | Talking to the payment provider: checkout, portal, webhook signature, invoice item | **cogno-meter** |
 | The provider's keys, price ids, and which plan each one is | **host** |
 | The fixed fallback rate, stamping the rate on each row | **host** |
-| Usage rows, period totals, who is charged for a call, the reports | **cogno-meter** (`ledger`) |
+| Usage rows, period totals, who is charged for a call, the reads by day, person or model | **cogno-meter** (`ledger`) |
 | Whether a turn may run, and the overage of a closed period | **cogno-meter** (`guard`) |
+| Cost reports in text and figures, who may see whose, the reading of an audit trail | **cogno-meter** (`reports`) |
+| The role names, the directories, the description of the tool a model reads | **host** |
 | Durable stores (the ledger's tables, the subscription rows, the daily rates), when a period is billed | **host** |
 | The webhook endpoint, who may open a checkout for whom | **host** |
 | Per-tenant model overrides, BYOK key storage | **host** |
