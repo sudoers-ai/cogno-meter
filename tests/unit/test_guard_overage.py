@@ -163,6 +163,37 @@ async def test_a_split_that_cannot_be_read_is_not_a_split_of_zero(since_map, all
     assert "acme" not in str(caught.value)
 
 
+@pytest.mark.parametrize("empty", [{}, {"tenant": 0}, {None: 0, "platform": 0}],
+                         ids=["no-rows", "zero", "zeros"])
+async def test_an_empty_split_of_a_period_with_usage_is_not_the_full_price(empty):
+    """Ten million tokens over at 3.20, all on the tenant's own key at half the price: 16.00 are owed,
+    and an empty split would make them 32.00."""
+    half = plan("grove", monthly_token_limit=2_000_000, overage_price=3.2, own_key_overage_factor=0.5)
+    world = World(12_000_000)
+
+    async def origin_tokens(tenant_id, *, period=None, since=None):
+        return world.split
+    world.origin_tokens, world.split = origin_tokens, empty
+    with pytest.raises(OriginLedgerUnavailable) as caught:
+        await biller(world, plan_of=lambda s: half).settle("acme")
+    assert "acme" not in str(caught.value)
+    for flag in (False, 1, "yes"):
+        out = await biller(world, plan_of=lambda s: half,
+                           empty_split_is_full_price=flag).bill_all(["acme"])
+        assert (out["billed"], out["failed"]) == (0, 1)
+    assert world.sent == [] and world.claimed == set()                     # still chargeable
+    world.split = {"tenant": 12_000_000}
+    assert await biller(world, plan_of=lambda s: half).bill_tenant("acme") == 16.0
+    world.split = empty
+    assert await biller(world, plan_of=lambda s: half, empty_split_is_full_price=True).bill_tenant(
+        "globex") == 32.0
+
+
+async def test_an_empty_split_of_a_period_nobody_used_is_an_answer():
+    assert await split(Origins({}, {}), rollup_billable=0) == (0, 0)
+    assert await split(Origins({}, {}), empty_split_is_full_price=True) == (0, 0)
+
+
 async def test_two_ledgers_that_disagree_are_reported(caplog):
     with caplog.at_level(logging.INFO, logger="cogno_meter"):
         await split(Origins({"tenant": 3}, {"tenant": 100}))
@@ -279,14 +310,15 @@ async def test_a_price_below_one_and_an_allowance_of_one_token_are_charged():
 
 
 @pytest.mark.parametrize("own, total, fraction, parts", [
-    (1, 3, 0.333333, (666_666, 1_333_334)), (5, 3, 1.0, (2_000_000, 0)), (1, 1, 1.0, (2_000_000, 0)), (0, 0, 0.0, (0, 2_000_000))])
+    (1, 3, 0.333333, (666_666, 1_333_334)), (5, 3, 1.0, (2_000_000, 0)), (1, 1, 1.0, (2_000_000, 0)),
+    (0, 0, 0.0, (0, 2_000_000))])
 async def test_the_audit_says_how_the_amount_was_split(own, total, fraction, parts):
     world = World()
 
     async def origin_tokens(tenant_id, *, period=None, since=None):
         return {"tenant": own} if since is not None else {"platform": total}
     world.origin_tokens = origin_tokens
-    await biller(world, own_key_since=5.0).settle("acme")
+    await biller(world, own_key_since=5.0, empty_split_is_full_price=True).settle("acme")
     detail = world.audits[0][3]
     assert (detail["fraction"], detail["tenant_tokens"], detail["full_tokens"]) == (fraction, *parts)
 

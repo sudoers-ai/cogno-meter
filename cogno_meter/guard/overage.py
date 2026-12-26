@@ -162,14 +162,18 @@ def reconcile_origin_overage(tenant_id: str, period: str, *, rollup_billable: in
 
 
 async def overage_origin_split(source: Any, tenant_id: str, *, period: str, rollup_billable: int,
-                               since: Optional[float], own_key: str = "tenant") -> "tuple[int, int]":
+                               since: Optional[float], own_key: str = "tenant",
+                               empty_split_is_full_price: bool = False) -> "tuple[int, int]":
     """``(tokens_on_own_key, total_tokens)`` of a period.
 
     ``source.origin_tokens(tenant_id, period=..., since=...)`` answers ``{origin: tokens}``. The
     first number counts only usage on or after ``since`` (epoch seconds, ``None`` = the whole
     period), the instant the discount took effect; the second counts everything, so usage from
     before it pays the full price. An answer of ``None``, or a count that is missing or unusable,
-    raises :class:`OriginLedgerUnavailable`."""
+    raises :class:`OriginLedgerUnavailable`. So does a split of NO tokens for a period that used
+    ``rollup_billable`` of them: its rows are missing, and whose key they ran on is not known.
+    ``empty_split_is_full_price=True`` returns ``(0, 0)`` for it, which bills every token at the full
+    price. Unsafe: a tenant that ran on its own key then pays for the discount it did not get."""
     own_map = await source.origin_tokens(tenant_id, period=period, since=since)
     all_map = await source.origin_tokens(tenant_id, period=period)
     if own_map is None or all_map is None:
@@ -182,6 +186,8 @@ async def overage_origin_split(source: Any, tenant_id: str, *, period: str, roll
     if own is None or None in counts:
         raise OriginLedgerUnavailable("the split of usage by key holds an unusable count")
     total = sum(c for c in counts if c is not None)
+    if total == 0 and rollup_billable > 0 and empty_split_is_full_price is not True:
+        raise OriginLedgerUnavailable("the split of usage by key is empty for a period with usage")
     reconcile_origin_overage(tenant_id, period, rollup_billable=rollup_billable,
                              ledger_total=total, tenant_tokens=own)
     return own, total
@@ -287,6 +293,7 @@ class OverageBiller:
     billed and never claimed, so ending an exemption leaves the period chargeable. ``charge`` (only
     the literal ``True``) lets money move. ``own_key_since`` is when the plan's
     ``own_key_overage_factor`` took effect. ``describe(charge)`` writes the invoice line.
+    ``empty_split_is_full_price`` is :func:`overage_origin_split`'s.
 
     ``release_on_unknown_outcome=True`` gives the claim back after ANY gateway failure, so the next
     run sends the charge again. If the first one had reached the provider and its idempotency key
@@ -299,6 +306,7 @@ class OverageBiller:
                  describe: Callable[[OverageCharge], Awaitable[str]] = default_description,
                  audit: Optional[Callable[[str, str, str, dict], Awaitable[Any]]] = None,
                  zero_terms_mean_plan: bool = False, release_on_unknown_outcome: bool = False,
+                 empty_split_is_full_price: bool = False,
                  is_conflict: Callable[[Exception], bool] = is_idempotency_conflict) -> None:
         self._meter = meter
         self._subs = subscriptions
@@ -316,6 +324,7 @@ class OverageBiller:
         self._audit = audit
         self._zero_terms_mean_plan = zero_terms_mean_plan is True
         self._release_on_unknown = release_on_unknown_outcome is True
+        self._empty_split_is_full_price = empty_split_is_full_price is True
         self._is_conflict = is_conflict
 
     async def bill_tenant(self, tenant_id: str, *, period: str = "",
@@ -415,8 +424,10 @@ class OverageBiller:
         if plan.own_key_overage_factor == 1:
             return 0, 0                # one price for every token: there is no split to read
         try:
-            return await overage_origin_split(self._meter, tenant_id, period=period,
-                                              rollup_billable=billable, since=self._own_key_since)
+            return await overage_origin_split(
+                self._meter, tenant_id, period=period, rollup_billable=billable,
+                since=self._own_key_since,
+                empty_split_is_full_price=self._empty_split_is_full_price)
         except OriginLedgerUnavailable:
             logger.error("event=overage_origin_unavailable tenant=%s period=%s", tenant_id, period)
             raise

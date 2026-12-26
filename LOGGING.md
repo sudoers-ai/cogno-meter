@@ -99,7 +99,7 @@ compares this table with the code, both ways.
 | `overage_skip_no_customer` | WARNING | A billable tenant has no customer at the provider. |
 | `overage_skip_no_allowance` | WARNING | A priced contract states no allowance, so nothing was billed. |
 | `overage_origin_reconcile` | INFO, WARNING | The two ledgers disagree; WARNING when the split is impossible. |
-| `overage_origin_unavailable` | ERROR | The split by key could not be read; the period was not charged. |
+| `overage_origin_unavailable` | ERROR | The split by key could not be read, or was empty; the period was not charged. |
 | `overage_dry_run` | INFO | What a charge would be; nothing was charged or claimed. |
 | `overage_already_billed` | INFO | The claim was taken before. |
 | `overage_billed` | INFO | An invoice item was created. |

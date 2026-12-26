@@ -97,7 +97,8 @@ process killed between the claim and the answer also leaves the claim, with no `
 * A period is `YYYY-MM`, and one that is still open is refused (`charge_open_period=True` charges it
   and never bills the rest of it).
 * Usage run on the tenant's own provider key costs `own_key_overage_factor` of the price, from
-  `own_key_since` on. If the split cannot be read, nothing is charged.
+  `own_key_since` on. If the split cannot be read, or is empty for a period that has usage, nothing is
+  charged (`empty_split_is_full_price=True` charges the full price for the empty one).
 * The amount is rounded half-up to the cent once. `estimate_overage_brl` uses the same functions, so
   a screen and an invoice agree.
 
