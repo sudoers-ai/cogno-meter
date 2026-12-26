@@ -335,6 +335,7 @@ async def test_a_row_with_no_detail_has_none():
     ('password="a\\"b" and more', 'password="***REDACTED***" and more'),
     ("aws_secret_access_key = x", "aws_secret_access_key = ***REDACTED***"),
     ("sent Bearer abc.def-123 ok", "sent Bearer ***REDACTED*** ok"),
+    ("a bearer  token=zq7-Xk9 x", "a bearer  token=***REDACTED***"),
     ("the bearer of bad news", "the bearer of bad news"), ("bearer abcdefgh", "bearer abcdefgh"),
     ("a password was changed", "a password was changed"), ("", ""), (None, "")])
 def test_what_is_masked(text, masked):
@@ -379,6 +380,13 @@ def test_a_secret_inside_json_inside_json(secret, depth):
          "a line break of its own", "closed on another line", "a backslash and no quote", "two backslashes"])
 def test_a_value_with_no_clear_end_is_masked_to_the_end_of_its_line(text, masked):
     assert redact_secrets(text) == masked
+
+
+@pytest.mark.parametrize("key", ["Authorization", "senha", "API Key", "token"])
+@pytest.mark.parametrize("fold", ["\n", "\r", "\r\n  ", " \n\t"],
+                         ids=["a line break", "a carriage return", "an indented line", "a space before it"])
+def test_a_bearer_token_on_the_next_line_is_masked_with_its_key(key, fold):
+    assert redact_secrets(f"{key}: Bearer{fold}zq7-Xk9mPl2Q\nHost: a.example") == f"{key}: ***REDACTED***\nHost: a.example"
 
 
 @pytest.mark.parametrize("value", ["5", "-1.50", "2e9", "null", "true", "False", "None"])
@@ -432,6 +440,7 @@ HOSTILE = {
     "a key and spaces": filled("token", " "), "a value of spaces": filled("token=", " "),
     "keys that open and never close": filled("", "token='a\n"), "key blocks that never end": filled("", "-----BEGIN A-----"),
     "key blocks that nearly end": filled("-----BEGIN A-----", "-----END A "), "bearers": filled("", "bearer "),
+    "a bearer and line breaks": filled("bearer", "\n"), "bearers and line breaks": filled("", "bearer\n"),
     "a bearer and letters": filled("bearer ", "a"), "ordinary words": filled("", "a password was changed. "),
     "a key and backslashes": filled("token", "\\"), "backslashes before a value": filled("token=", "\\"),
     "escaped keys": filled("", '\\"token\\": \\"a\\", '), "escaped and never closed": filled('\\"token\\": \\"', "\\\\\\\\\""),

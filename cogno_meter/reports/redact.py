@@ -39,7 +39,7 @@ _USER = re.compile(r"://[^\s/:@\"'\[]*:(?!\d{1,5}[/?#])")
 _END_OF_ADDRESS = re.compile(r"\s|['\"](?=[\s,:;}\])>]|$)")
 # At least eight characters, with a digit or a symbol among them: "the bearer of bad news" stays as it is.
 _BEARER = re.compile(
-    r"(?i)\b(?P<word>bearer)\s+(?=[A-Za-z0-9._~+/=-]*[0-9._~+/=-])[A-Za-z0-9._~+/=-]{8,}")
+    r"(?i)\b(?P<word>bearer)(?P<gap>\s+)(?=[A-Za-z0-9._~+/=-]*[0-9._~+/=-])(?P<token>[A-Za-z0-9._~+/=-]{8,})")
 # Whole, across real line breaks. One that never ends is masked to the end of the text.
 _PEM = re.compile(
     r"-----BEGIN [A-Z0-9 ]{1,40}-----.*?(?:-----END [A-Z0-9 ]{1,40}-----|\Z)", re.DOTALL)
@@ -111,8 +111,13 @@ def _without_passwords(text: str) -> str:
     return "".join(parts) + text[at:]
 
 
+def _beside_its_word(found: "re.Match[str]") -> str:
+    """A bearer token from the line after its word, brought up to it: a key masks the rest of its own line."""
+    return f"{found['word']} {found['token']}" if "\n" in found["gap"] or "\r" in found["gap"] else found[0]
+
+
 def redact_secrets(text: str) -> str:
     """``text`` with the secrets it introduces masked."""
-    text = _PEM.sub("***REDACTED PEM BLOCK***", text or "")
+    text = _BEARER.sub(_beside_its_word, _PEM.sub("***REDACTED PEM BLOCK***", text or ""))
     text = _without_passwords(_without_values(text))
     return _BEARER.sub(lambda m: f"{m.group('word')} {_MASK}", text)
