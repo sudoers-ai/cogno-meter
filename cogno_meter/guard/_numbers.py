@@ -65,8 +65,10 @@ def read_count(raw: Any, field: str, *, lenient: bool = False) -> Optional[int]:
     if raw is None:
         return None
     if lenient is True:
+        if not raw and (isinstance(raw, bool) or not isinstance(raw, (int, float, Decimal))):
+            return None                          # "", False, an empty list: nobody stated a zero
         try:
-            return int(raw or 0)
+            return int(raw)
         except (TypeError, ValueError, OverflowError):
             raise UnreadableValue(field) from None
     value = read_whole(raw, field)

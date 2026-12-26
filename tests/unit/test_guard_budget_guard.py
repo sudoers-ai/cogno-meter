@@ -7,7 +7,7 @@ import pytest
 from guard_catalogue import (CATALOGUE, GROVE, SEED, Ledger, Monthly, Store, contact, plan,
                              subscription, tenant)
 
-from cogno_meter import BudgetReason
+from cogno_meter import BudgetInputs, BudgetReason, evaluate_budget
 from cogno_meter.guard import (AUDIT_ACTIONS, BudgetDecision, BudgetGuard, GuardPolicy, OnFailure,
                                PlanCatalogue, QuotaExceededError, TokenCapReason, UnverifiedReason,
                                default_text, runtime_limits)
@@ -416,11 +416,42 @@ async def test_an_agreed_price_of_zero_stops_at_the_allowance():
     await Rig(sub=sub, used=1_000, policy={"zero_terms_mean_plan": True}).allowed()
 
 
-async def test_an_allowance_of_zero_never_reads_as_no_limit():
-    for price in (0.0, 3.0):
-        rig = Rig(sub=subscription(monthly_token_limit=0, overage_price=price))
-        assert (await rig.refused()).reason is BudgetReason.MONTHLY_TOKENS
-        assert rig.monthly.calls == []
+@pytest.mark.parametrize("price", [0.0, 0.5, 3.0])
+@pytest.mark.parametrize("used", [0, 1, 50_000_000])
+@pytest.mark.parametrize("where", ["contract", "plan"])
+async def test_an_allowance_of_zero_is_no_quota_here_and_in_the_pure_decision(where, used, price):
+    """Eighteen turns: the zero in the contract or in the plan, whatever was used and at any price."""
+    open_plan = plan("grove", monthly_token_limit=0, overage_price=price, daily_token_cap_pct=0.0,
+                     identity_daily_token_cap_pct=0.0)
+    terms = dict(monthly_token_limit=0, overage_price=price) if where == "contract" else {}
+    catalogue = CATALOGUE if where == "contract" else PlanCatalogue({"grove": open_plan},
+                                                                    fallback_id="grove")
+    rig = Rig(sub=subscription(**terms), used=used, catalogue=catalogue)
+    assert (await rig.allowed()).warnings == [] and rig.monthly.calls == []
+    pure = evaluate_budget(BudgetInputs(monthly_token_limit=0, monthly_tokens_used=used,
+                                        overage_price=price))
+    assert (pure.blocked, pure.warnings) == (False, [])
+
+
+async def test_an_allowance_of_zero_lifts_the_quota_and_nothing_else():
+    zero = subscription(monthly_token_limit=0)
+    full = Rig(sub=zero, ledger=Ledger(tokens=500_000))                    # a quarter of the plan's
+    assert (await full.refused()).reason is TokenCapReason.TENANT_DAILY_TOKENS
+    assert (await Rig(sub=zero, ledger=Ledger(spend=12.0)).refused()
+            ).reason is BudgetReason.TENANT_DAILY
+
+
+@pytest.mark.parametrize("absent", [None, "", False, [], -5],
+                         ids=["none", "blank", "false", "list", "negative"])
+async def test_an_allowance_nobody_stated_is_the_plans_and_never_no_quota(absent):
+    policy = {"lenient_records": True}                  # the strict reading refuses all but None
+    sub = subscription("seed", monthly_token_limit=absent)
+    assert (await Rig(sub=sub, used=600_000, policy=policy).refused()
+            ).reason is BudgetReason.MONTHLY_TOKENS
+    await Rig(sub=sub, used=479_999, policy=policy).allowed()
+
+
+async def test_the_legacy_zero_means_the_plan_by_option():
     legacy = Rig(sub=subscription(monthly_token_limit=0, overage_price=0.0),
                  policy={"zero_terms_mean_plan": True}, used=1_999_999)
     assert (await legacy.allowed()).warnings == ["monthly_tokens:80pct"]
@@ -447,8 +478,6 @@ async def test_the_lenient_contract_is_an_option():
         await Rig(sub=subscription(**change), policy=lenient, used=10**7).allowed()
     stopped = Rig(sub=subscription(status="canceled"), policy=lenient)
     assert (await stopped.refused()).reason is BudgetReason.SUBSCRIPTION_INACTIVE
-    negative = Rig(sub=subscription(monthly_token_limit=-5), policy={"lenient_records": True})
-    assert (await negative.refused()).reason is BudgetReason.MONTHLY_TOKENS
 
 
 # ── degrading ─────────────────────────────────────────────────────────────────────────────────

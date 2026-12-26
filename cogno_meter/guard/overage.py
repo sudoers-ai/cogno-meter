@@ -119,7 +119,8 @@ def resolve_billing_terms(sub: Any, plan: PlanDefinition, *,
 
     The SUBSCRIPTION wins, because it records what this tenant agreed to: raising a catalogue price
     must not reprice an existing customer. What it does not state (``None``) comes from ``plan``.
-    A ``0`` is a term like any other: an agreed price of zero is never replaced by the plan's.
+    A ``0`` is a term like any other: an agreed price of zero is never replaced by the plan's, and an
+    allowance of zero is no monthly quota, so there is nothing to be over and nothing to charge.
     ``zero_means_plan=True`` reads it as "not stated", for rows written before the fields existed;
     a tenant who negotiated a zero is then charged the plan's price."""
     limit = read_count(getattr(sub, "monthly_token_limit", None), "monthly_token_limit")

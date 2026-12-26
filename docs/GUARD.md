@@ -39,6 +39,12 @@ answers `daily_spend_brl` and `daily_tokens` over the last 24 hours, and `usage.
 4. The strictest crossed limit speaks. A limit that is waived for this turn (the quota of an exempt
    tenant; a stopped plan or an empty quota on a maintenance turn) does not waive the others.
 
+5. A monthly allowance of `0`, in the contract or in the plan, is **no monthly quota**, the reading of
+   `cogno_meter.evaluate_budget`: the gate does not stop at it and nothing is charged past it. An
+   allowance nobody stated is `None`, and the plan's applies. The daily ceilings hold in both cases.
+   A store that writes `0` where nobody stated anything (the default of `cogno_meter.Subscription`)
+   needs `zero_terms_mean_plan=True`.
+
 **What cannot be checked is refused**, with an `UnverifiedReason`. An answer that is not a number
 (`None`, NaN, infinite, negative, a boolean, text) never passes, whatever the policy.
 
@@ -85,8 +91,8 @@ run charges it. `release_on_unknown_outcome=True` releases it by itself: a provi
 idempotency key for a limited time, so a later run can then charge the customer a second time. A
 process killed between the claim and the answer also leaves the claim, with no `unsettled` entry.
 
-* A `0` in the contract is a zero: a price of zero is never charged, and without an allowance there
-  is nothing to be over. `zero_terms_mean_plan=True` reads it as "not stated".
+* A `0` in the contract is a zero: a price of zero is never charged, and an allowance of zero is no
+  monthly quota, so there is nothing to be over. `zero_terms_mean_plan=True` reads it as "not stated".
 * A period is `YYYY-MM`, and one that is still open is refused (`charge_open_period=True` charges it
   and never bills the rest of it).
 * Usage run on the tenant's own provider key costs `own_key_overage_factor` of the price, from

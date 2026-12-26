@@ -16,6 +16,11 @@ that did not load, a ceiling that is not a number: each refuses with its own
 one, and ``on_ledger_failure`` has no default. No option lets a NaN, an infinite, a negative, a
 boolean or a textual MEASUREMENT through, and none turns a missing one into zero.
 
+**A monthly allowance of ``0`` is no monthly quota**, as in :func:`cogno_meter.evaluate_budget`: the
+gate does not stop at it, and :mod:`~cogno_meter.guard.overage` has nothing to be over. It is stated,
+in the contract or in the plan. An allowance that is ABSENT is ``None``, and the plan's applies. The
+daily ceilings hold in both cases.
+
 A gate, not a reservation: two turns authorized at the same instant read the same spend. The spend
 is a rolling day in the plan currency; which rows count is the ledger's to say.
 """
@@ -132,7 +137,8 @@ class GuardPolicy:
       negative counts as NOT SET, so a mistyped ceiling silently is no ceiling. NaN and infinity
       are refused even so.
     * ``zero_terms_mean_plan``: ``True`` reads a ``0`` in the contract as "not stated" and takes the
-      plan's value, for rows written before the field existed. A negotiated ``0`` is then lost.
+      plan's value, for a store that writes ``0`` where nobody stated anything (the default of
+      :class:`cogno_meter.Subscription`). A negotiated ``0`` is then lost.
     * ``clamp_excluded_spend``: ``True`` lets an excluded amount larger than the whole spend bring it
       to zero. By default a sum that disagrees with its own total excludes nothing.
     * ``waived_limit_hides_ceiling``: ``True`` looks at one crossed limit per turn. When it is one
@@ -595,16 +601,7 @@ class BudgetGuard:
         return decision
 
     @staticmethod
-    def _judge(inputs: BudgetInputs) -> BudgetVerdict:
-        """The pure decision, plus the case it reads as "no quota": terms that include ZERO tokens
-        stop at once, even with an overage price. The biller charges nothing without a stated
-        allowance, so such a tenant would run without a limit and without a bill."""
-        verdict = evaluate_budget(inputs)
-        if not verdict.blocked and inputs.monthly_token_limit <= 0:
-            return replace(verdict, blocked=True, reason=BudgetReason.MONTHLY_TOKENS)
-        return verdict
-
-    def _crossed(self, inputs: BudgetInputs) -> "tuple[BudgetVerdict, list[BudgetVerdict]]":
+    def _crossed(inputs: BudgetInputs) -> "tuple[BudgetVerdict, list[BudgetVerdict]]":
         """``(the verdict once every crossed limit is set aside, one verdict per crossed limit)``.
 
         The pure decision stops at the first limit it finds crossed. A limit that does not bind this
@@ -612,7 +609,7 @@ class BudgetGuard:
         rest asked again."""
         crossed: "list[BudgetVerdict]" = []
         while True:
-            verdict = self._judge(inputs)
+            verdict = evaluate_budget(inputs)
             if verdict.reason is None:
                 return verdict, crossed
             crossed.append(verdict)
@@ -711,7 +708,10 @@ class BudgetGuard:
 
     def _terms(self, sub: Any, plan: PlanDefinition) -> "tuple[int, float]":
         """``(monthly quota, overage price)``. The price is read only as a PERMISSION: a positive
-        one lets a plan run past its quota, and the invoice computes the money elsewhere."""
+        one lets a plan run past its quota, and the invoice computes the money elsewhere.
+
+        ``0`` is no quota and ``None`` is a quota nobody stated. A negative one, which only a lenient
+        reading lets this far, is not stated either: it must not end as "no quota"."""
         lenient = self._policy.lenient_records
         try:
             limit = read_count(getattr(sub, "monthly_token_limit", None), "monthly_token_limit",
@@ -719,13 +719,14 @@ class BudgetGuard:
             rate = read_amount(getattr(sub, "overage_price", None), "overage_price", lenient=lenient)
         except UnreadableValue:
             raise _Unverified(UnverifiedReason.TERMS) from None
+        limit = None if limit is not None and limit < 0 else limit
         zero_is_unset = self._policy.zero_terms_mean_plan
         if limit is None or (zero_is_unset and limit <= 0):
             # A row that states no allowance is not complete enough to grant a permission.
             return plan.monthly_token_limit, plan.overage_price
         if rate is None or (zero_is_unset and rate <= 0):
             rate = plan.overage_price
-        return max(0, limit), rate
+        return limit, rate
 
     def _pending(self, pending_tokens: Any) -> int:
         lenient = self._policy.lenient_records

@@ -60,7 +60,12 @@ def test_the_lenient_reading_takes_text_and_reads_the_rest_as_not_set():
     assert read_amount("abc", "x", lenient=True) is None
     assert read_amount([], "x", lenient=True) is None
     assert read_count("900", "x", lenient=True) == 900
-    assert read_count("", "x", lenient=True) == 0
+    assert read_count("0", "x", lenient=True) == read_count(0.0, "x", lenient=True) == 0
+
+
+@pytest.mark.parametrize("raw", ["", False, [], {}], ids=["blank", "false", "list", "dict"])
+def test_what_states_no_number_is_not_a_count_of_zero(raw):
+    assert read_count(raw, "x", lenient=True) is None
 
 
 @pytest.mark.parametrize("raw", [NAN, INF, -INF, 10**400], ids=["nan", "inf", "minus-inf", "huge"])

@@ -55,7 +55,7 @@ class PlanDefinition:
     id: str
     label: str
     # ── billing ───────────────────────────────────────────────────────
-    monthly_token_limit: int          # billable tokens included per period
+    monthly_token_limit: int          # billable tokens included per period; 0 = no monthly quota
     price_brl: float                  # subscription base per period; 0 = free or negotiated
     # Charge per 1M billable tokens past the allowance. 0 = the plan stops at its allowance
     # (``cogno_meter.evaluate_budget``) and is never billed for overage. Keep it above the provider
