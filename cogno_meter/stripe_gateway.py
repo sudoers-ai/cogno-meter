@@ -258,7 +258,8 @@ class StripeBillingGateway:
     ``api_key``
         the secret key, or a function asked before every call (key rotation without a restart).
     ``webhook_secret``
-        the endpoint's signing secret; ``""`` when this process receives no webhooks.
+        the endpoint's signing secret; ``""`` when this process receives no webhooks. A blank one,
+        spaces included, is no secret: nothing is accepted.
     ``price_map``
         ``{plan_id: Stripe price id}``. A plan with a blank price cannot be bought.
     ``unknown_price_plan_id``
@@ -488,7 +489,7 @@ class StripeBillingGateway:
             raise
 
     async def _read_webhook(self, payload: bytes, signature: str) -> BillingEvent:
-        if not self._webhook_secret:
+        if not (self._webhook_secret or "").strip():       # anybody can sign with spaces
             raise RuntimeError("the Stripe webhook secret is not configured")
         stripe = self._sdk()
         _ask("verify_webhook", stripe.Webhook.construct_event,

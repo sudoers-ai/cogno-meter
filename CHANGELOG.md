@@ -38,6 +38,7 @@
     later (a bank slip) gives it then; a free trial and a discount of the whole price give it at once.
   - A webhook the provider has to send again raises, and is logged first (`stripe_webhook_refused`): a bad
     signature, a subscription that cannot be read, a payment that cleared before its subscription changed.
+  - A webhook secret made of spaces is no secret: it is refused as not configured, like an empty one.
   - `read_subscription` answers the subscription's status, plan, period and pending cancellation as Stripe
     has them now, stamped with the time it asked. An invoice too long for its webhook changes nothing.
   - A provider that says nothing holds an event for ten seconds and no more (`ANSWER_WITHIN`). What is read
