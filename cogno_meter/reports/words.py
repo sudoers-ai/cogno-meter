@@ -68,8 +68,9 @@ _DISTRIBUTION_RE = re.compile(
     rf" (?:{'|'.join(DISTRIBUTION_FRAMES)}) (?:por|pelo|pela|pelos|pelas|entre|by|per|across) "
     r"(?:(?:o|a|os|as|cada|el|la|los|las|each|the) )?(?P<noun>[a-z]+) ")
 
-#: The cuts that show what ONE person spent, and the reports that are about one.
-PERSON_CUTS: "frozenset[str]" = frozenset({"user", "group_member", "message"})
+#: The cuts that show what ONE person spent, and the reports that are about one. A conversation counts as
+#: one person's: its id is often made of their address.
+PERSON_CUTS: "frozenset[str]" = frozenset({"user", "group_member", "message", "session"})
 PROFILE_DIMENSIONS: "frozenset[str]" = frozenset({"profile", "acquisition"})
 PERSON_DIMENSIONS: "frozenset[str]" = frozenset({"user", "contact"})
 #: The report by pipeline stage, which is not a cut either.

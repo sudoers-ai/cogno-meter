@@ -133,6 +133,11 @@ The person's words win over the model's argument when they name exactly one cut 
 about what one person spent is answered with `PER_PERSON_COST_PRIVATE`. `is_person_cost_cut` is that rule
 alone, for whoever stops the call before it is made.
 
+A question is about one person when it has a `user_id` or a `person`, asks for a profile, or cuts by `user`,
+`group_member`, `message` or `session`: a conversation counts as one person's, and its id is often made of
+their address. In a room it is refused to everybody, with `own_totals_in_rooms=True` too. What a room may ask
+for is the company by `day`, `week`, `month`, `persona`, `model` or `group`, and by stage.
+
 | `AskPolicy` | Default | What the other value gives up |
 | --- | --- | --- |
 | `own_totals_in_rooms` | `False` | `True`: in a room, somebody who sees only their own figures reads them aloud. |
