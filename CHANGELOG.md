@@ -91,9 +91,12 @@
     never answers with the whole company's.
   - Who sees only their own figures does not learn which rooms the company has: a group is looked for among
     the rooms they used in that window, and any other name gets one sentence, after the same reads.
-  - A group that the person asked to leave out is never the one that is read, by its name or by its id. The
-    search for a room answers `LEFT_OUT`.
-  - A name that is only near somebody's is answered with a question that names up to three people.
+  - A group that the person asked to leave out is not the one that is read, by its name or by its id, when the
+    search for a room reads the sentence and answers `LEFT_OUT`. Nor is one asked for by its id, when that
+    search does not find it by its own name. Without that search nobody reads the sentence, and the group is
+    read.
+  - For who sees everybody, a name that is only near somebody's is answered with a question that names up to
+    three people.
   - A read that failed has the status `UNREAD` and no figures, never a zero. So has a cut whose lines cannot
     make its total, after a second reading: a turn may be written in the middle of the first.
   - What is left out is said: the lines past the limit (`more`) and the parts of a line past it

@@ -45,7 +45,7 @@ from cogno_meter.reports.cuts import (DEFAULT_GRANULARITY, DEFAULT_MESSAGE_LINES
                                       models_only, person_name, point_of, remainder, render, same_figures)
 from cogno_meter.reports.figures import NUMBERS_EN, check_style, count, money, spent
 from cogno_meter.reports.names import (ASK, LEFT_OUT, SURE, Found, NameSearchFailed, SearchName,
-                                       find_by_name)
+                                       find_by_name, same_name)
 from cogno_meter.reports.windows import (COST_WINDOWS, MAX_WINDOW_DAYS, CostWindow, bucket_bounds,
                                          is_yet_to_come, period_cutoff, period_label, resolve_cost_window,
                                          resolve_explicit_window, whole_history_note,
@@ -314,8 +314,8 @@ class CostReports:
 
         ``date_from`` and ``date_to`` win over ``period``, and ``period`` over ``period_days``. Every window
         ends today: ``last_day`` is never a day that has not come yet. ``group`` is the registered name of one
-        room, and ``group_said`` what the person wrote, for ``search_room_name``. A room that sentence leaves
-        out is not read."""
+        room, and ``group_said`` what the person wrote, for ``search_room_name``. A room which that search says
+        was left out is not read; without it nobody reads the sentence."""
         try:
             scope = await self._admit(tenant_id, role, caller_id, user_id, person)
             if isinstance(scope, ReportAnswer):
@@ -402,8 +402,9 @@ class CostReports:
         if not offered:
             return refused("Not available: no one by that name was found. Give the exact name or the "
                            "user_id.")
-        # one name that several people have is no choice to offer
-        if len(offered) > MAX_OFFERED_PEOPLE or (len(offered) == 1 and len(written) > 1):
+        # one name that several people have is no choice to offer, and neither is the name that was typed
+        if len(offered) > MAX_OFFERED_PEOPLE or (len(written) > 1 and (
+                len(offered) == 1 or any(same_name(label, name) for label in offered))):
             return refused("Not available: more than one person matches that name — narrow it, or give "
                            "the user_id.")
         return refused(f"Not available: No exact match for {echo(name)!r}. Did you mean "

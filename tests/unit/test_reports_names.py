@@ -108,10 +108,9 @@ def test_a_room_that_is_left_out_is_not_a_sure_one(typed, asked_about, near):
     assert repr(found) == "Found(outcome='left_out')"
 
 
-@pytest.mark.parametrize("reply", [answer("none"), answer("sure", "ovens"), answer("sure", "counter"),
-                                   answer("ask", options=["ovens", "counter"])],
-                         ids=["none", "that one", "another", "several"])
-def test_any_other_answer_leaves_an_id_as_it_is(reply):
+@pytest.mark.parametrize("reply", [answer("sure", "ovens"), answer("ask", options=["ovens", "counter"])],
+                         ids=["that one", "that one among several"])
+def test_an_answer_that_has_that_room_leaves_an_id_as_it_is(reply):
     search, asked = heard(reply)
     found = find_by_name("ovens", ROOMS, search, **ALL_BUT)
     assert (found.outcome, found.id, len(asked)) == ("sure", "ovens", 1)
@@ -135,8 +134,17 @@ def test_left_out_is_an_answer_about_one_of_the_rooms(reply, given):
     assert failed.value.error_class in ("ValueError", "AttributeError")
 
 
+def test_the_id_says_which_of_the_rooms_of_one_name_is_asked_about():
+    kitchens = [("k1", "Kitchen"), ("k2", " KITCHÉN. "), ("counter", "Counter")]
+    search, asked = heard(answer("left_out", "k1"))
+    assert find_by_name("k1", kitchens, search, said="all but the kitchen", rooms=True).outcome == "left_out"
+    assert asked == [("Kitchen", [kitchens[0], kitchens[2]], "all but the kitchen", False)]
+
+
 def test_an_id_is_not_read_when_nobody_can_say_whether_it_was_left_out():
-    for reply in (None, answer("maybe"), answer("left_out", "cellar")):
+    # one that does not find a room by its own name dropped it, and did not say so
+    for reply in (None, answer("maybe"), answer("left_out", "cellar"), answer("none"), answer("sure", "counter"),
+                  answer("ask", options=["counter"])):
         with pytest.raises(NameSearchFailed):
             find_by_name("ovens", ROOMS, heard(reply)[0], **ALL_BUT)
 

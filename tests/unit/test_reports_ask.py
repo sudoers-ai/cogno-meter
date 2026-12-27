@@ -238,7 +238,7 @@ async def test_the_evidence_of_a_question_that_was_understood(reports):
 async def test_the_group_and_what_was_said_reach_the_search():
     seen = {}
 
-    def search(query, entries, said=""):
+    def search(query, entries, said, near):
         from types import SimpleNamespace
         seen.update(query=query, said=said)
         return SimpleNamespace(outcome="sure", chosen=SimpleNamespace(id="ovens"))

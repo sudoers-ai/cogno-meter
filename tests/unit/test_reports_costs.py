@@ -365,6 +365,15 @@ async def test_the_question_about_a_person_names_the_ones_to_choose_from(names, 
                           "the user — do not guess.")
 
 
+@pytest.mark.parametrize("names, typed", [
+    (["Rósa Forneira", "Rosa Forneira"], "Rósa Forneira"), (["Rósa Forneira", "Rosa Forneira"], "rosa  forneira"),
+    (["Rosa Forneira", "Rosa Forneira", "Rosana Padeira"], "Rosa Forneira")],
+    ids=["an accent", "neither as it is written", "two of that name and a near one"])
+async def test_the_name_that_was_typed_is_not_offered_back(names, typed):
+    """It would say that nobody has that name, and the answer to it would be the same question."""
+    assert (await of_the_people_called(names, typed)).text == NARROW_IT
+
+
 async def test_a_choice_that_is_none_is_not_offered():
     three = ["Rosana Padeira", "Roseli Moleira", "Rosa Forneira"]
     assert "Did you mean" in (await of_the_people_called(three)).text
@@ -1154,6 +1163,13 @@ async def test_a_room_the_person_leaves_out_is_never_the_one_that_is_read():
     for said in ("", None, "all but Counter", "the Morning ovens"):
         answer, _ = await in_the_shop(OWNER, "ovens", said)
         assert answer.data["total"]["tokens"] == 407, said
+
+
+async def test_one_of_two_rooms_that_share_the_name_left_out_is_not_read_by_its_id():
+    for who, first in ((OWNER, "Not available: the user asked to leave «Proofing» OUT."), (IN_A_ROOM, NOTHING_OF_YOURS)):
+        answer, _ = await in_the_shop(who, "p1", "all but Proofing")
+        assert (answer.status, answer.data) == (REFUSED, None) and answer.text.startswith(first)
+        assert (await in_the_shop(who, "p1", "all but Counter"))[0].measured
 
 
 async def test_the_name_of_a_room_that_is_left_out_stays_on_its_line():
