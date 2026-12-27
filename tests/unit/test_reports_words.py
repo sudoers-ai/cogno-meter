@@ -1,12 +1,14 @@
 """Which cut and which window a message names, and which requests are about one person."""
 
 import pytest
+from reports_world import BAKERY, HOUR, RULES, used
 
-from cogno_meter.ledger import SPEND_GRANULARITIES
+from cogno_meter.ledger import SPEND_GRANULARITIES, breakdown_events
 from cogno_meter.reports import (COST_WINDOWS, CUT_OF_DIMENSION, DISTRIBUTION_FRAMES, DISTRIBUTION_NOUNS,
                                  GRANULARITY_LEXICON, WINDOW_LEXICON, as_cut, as_window,
                                  cuts_after_a_frame, folded_words, granularity_from_text,
                                  is_person_cost_cut, window_from_text)
+from cogno_meter.reports.words import PERSON_CUTS
 
 
 def test_the_tables_are_folded_and_name_only_what_exists():
@@ -63,10 +65,19 @@ def test_a_window_written_another_way_is_read(asked, window):
     {"granularity": "user"}, {"granularity": "group_member"}, {"granularity": "Message"},
     {"granularity": "users"}, {"said": "por usuário"}, {"by": "user"}, {"by": " Group_Member "},
     {"user_id": "rosa"}, {"person": "Rosa"}, {"dimension": "profile"}, {"dimension": "Acquisition"},
-    {"dimension": "user"}, {"dimension": "contact"}, {"dimension": "turn"}],
+    {"dimension": "user"}, {"dimension": "contact"}, {"dimension": "turn"}, {"granularity": "session"}],
     ids=lambda r: "-".join(f"{k}={v}" for k, v in r.items()))
 def test_a_request_about_one_person_is_known(request_):
     assert is_person_cost_cut(**request_) is True
+
+
+def test_every_cut_that_tells_two_people_apart_is_a_person_cut():
+    """Two people share the hour, the room, the persona and the model: a cut that still has a line for each of
+    them shows what one person spent. A cut the ledger gains one day is asked the same."""
+    rows = [used(BAKERY, who, HOUR, persona="coach", session=f"{BAKERY}/room/ovens/{who}")
+            for who in ("rosa", "ivo")]
+    assert PERSON_CUTS == {cut for cut in SPEND_GRANULARITIES
+                           if len(breakdown_events(rows, cut, rules=RULES, limit=9).groups) == len(rows)}
 
 
 @pytest.mark.parametrize("request_", [

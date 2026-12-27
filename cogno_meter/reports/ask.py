@@ -41,7 +41,7 @@ PER_PERSON_COST_PRIVATE = ("Not available here: per-person AI cost is private â€
                            "direct message.")
 #: The longest window of the two reports that are not a cut, in days.
 _MAX_REPORT_DAYS = 30
-#: The person cuts: in JSON their lines go without the key, which is an id.
+#: The cuts whose key is a person's id: in JSON their lines go without it.
 _KEYED_BY_PERSON = frozenset({"user", "group_member"})
 _DIMENSIONS = (STAGE_DIMENSIONS | PROFILE_DIMENSIONS | DEFAULT_DIMENSIONS | frozenset(CUT_OF_DIMENSION))
 

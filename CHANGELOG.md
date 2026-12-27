@@ -114,6 +114,9 @@
 
 ### Changed
 
+- **In a room the cut by session is refused like the other cuts by person**, with the same sentence, and with
+  `own_totals_in_rooms=True` too. Each of its lines was what one person spent and, with `raw_ids=True`, an id
+  that is often made of their address. In private it is answered as before.
 - **A search for a name handed to the reports is called with `near`** (`SearchName`), and has to take it:
   `search_name(query, entries, said=..., near=...)`. It is `True` for who sees everybody and `False` for who
   sees only their own figures, and then only a whole registered name, or an id, may be `"sure"`. A search

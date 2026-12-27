@@ -4,12 +4,15 @@ import json
 from dataclasses import FrozenInstanceError, fields
 
 import pytest
-from reports_world import BAKERY, People, ledger, person, reports_over
+from reports_world import BAKERY, HOUR, People, ledger, person, reports_over, used
 
 from cogno_meter.reports import (ERROR, OK, PER_PERSON_COST_PRIVATE, AskPolicy, CostQuestion, Reach,
-                                 ReportLabels, ToolAnswer, answer_cost_question)
+                                 ReportLabels, ToolAnswer, answer_cost_question, reach_of_roles)
 
 REFUSED_IN_ROOM = ToolAnswer(OK, PER_PERSON_COST_PRIVATE, ("group_per_person_refused",))
+#: Two people, each in a conversation whose id ends in their number, as it may over a messaging channel.
+TALKS = [used(BAKERY, "rosa", HOUR, tokens=150, session=f"{BAKERY}:chat:+000 555 0101"),
+         used(BAKERY, "ivo", HOUR, tokens=400, session=f"{BAKERY}:chat:+000 555 0102")]
 
 
 @pytest.fixture
@@ -36,13 +39,38 @@ async def test_a_role_that_may_not_see_costs(reports, role):
 
 @pytest.mark.parametrize("question", [
     {"granularity": "user"}, {"granularity": "message"}, {"dimension": "profile"}, {"user_id": "ivo"},
-    {"person": "Ivo Lemos"}, {"by": "group_member"}, {"said": "custo por usuário"}],
-    ids=lambda q: "-".join(q))
+    {"person": "Ivo Lemos"}, {"by": "group_member"}, {"said": "custo por usuário"},
+    {"said": "custo por conversa"}], ids=lambda q: "-".join(q))
 @pytest.mark.parametrize("room", [True, None, 0, "", "no"], ids=["true", "none", "zero", "blank", "no"])
 async def test_what_one_person_spent_is_not_said_in_a_room(reports, question, room):
     assert await ask(reports, **question, in_shared_room=room) == REFUSED_IN_ROOM
     in_private = await ask(reports, **question)
     assert in_private.text != PER_PERSON_COST_PRIVATE
+
+
+@pytest.mark.parametrize("role", ["owner", "manager"])
+@pytest.mark.parametrize("question", [
+    {"granularity": "session"}, {"dimension": "session"}, {"said": "custo de IA por conversa"},
+    {"granularity": "session", "format": "json"}], ids=["granularity", "dimension", "said", "json"])
+async def test_a_room_does_not_read_what_a_conversation_cost(question, role):
+    reports = reports_over(await ledger(TALKS), raw_ids=True,
+                           reach_of=reach_of_roles(everyone={"owner", "manager"}))
+    in_room = await ask(reports, role=role, in_shared_room=True, **question)
+    in_private = await ask(reports, role=role, **question)
+    for told in ("555 0101", "150", "555 0102", "400"):
+        assert told in in_private.text and told not in in_room.text
+    assert in_room == REFUSED_IN_ROOM
+
+
+async def test_in_private_what_a_conversation_cost_is_read(reports):
+    assert (await ask(reports, "custo por conversa")).text == (
+        "💰 AI cost by conversation (session) — whole tenant 'bakery-one', "
+        "last 7 days: 2031-05-08 → 2031-05-14 (UTC):\n- **Total**: 580 tokens | R$ 0.6600\n"
+        "- session 1: 400 tokens | R$ 0.5000\n- session 2: 150 tokens | R$ 0.1500\n"
+        "- (no conversation — maintenance, outbound): 30 tokens | R$ 0.0100")
+    assert (await ask(reports, "custo por conversa", role="clerk")).text == (
+        "💰 AI cost by conversation (session) — your own usage, last 7 days: 2031-05-08 → 2031-05-14 (UTC):\n"
+        "- **Total**: 150 tokens | R$ 0.1500\n- session 1: 150 tokens | R$ 0.1500")
 
 
 async def test_a_room_hears_about_the_company(reports):
@@ -55,9 +83,10 @@ async def test_ones_own_total_is_one_persons_cost_too(reports):
         assert await ask(reports, role="clerk", in_shared_room=True, **question) == REFUSED_IN_ROOM
     aloud = await ask(reports, role="clerk", in_shared_room=True, policy=AskPolicy(own_totals_in_rooms=True))
     assert "your own usage" in aloud.text and "150 tokens" in aloud.text
-    still = await ask(reports, role="clerk", in_shared_room=True, granularity="user",
-                      policy=AskPolicy(own_totals_in_rooms=True))
-    assert still == REFUSED_IN_ROOM
+    for cut in ("user", "group_member", "message", "session"):
+        still = await ask(reports, role="clerk", in_shared_room=True, granularity=cut,
+                          policy=AskPolicy(own_totals_in_rooms=True))
+        assert still == REFUSED_IN_ROOM, cut
 
 
 async def test_who_asks_is_never_the_question(reports):
