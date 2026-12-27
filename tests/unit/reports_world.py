@@ -91,6 +91,35 @@ def room(tenant_id, group_id, name):
     return SimpleNamespace(tenant_id=tenant_id, group_id=group_id, name=name)
 
 
+def verdict(outcome, chosen=None, options=()):
+    """What a search answers: the entries by their id. The other words in it are nobody's name."""
+    return SimpleNamespace(outcome=outcome, chosen=chosen and SimpleNamespace(id=chosen),
+                           options=[SimpleNamespace(id=i, label="made up", score=0.5) for i in options])
+
+
+def search(query, entries, said="", near=False):
+    """How an application may look for a name: the whole of it, whatever its case, and how it begins only for
+    who may hear of a near one. "All but the ovens" leaves the ovens out."""
+    typed = query.casefold()
+    fits = ([i for i, label in entries if label.casefold() == typed]
+            or [i for i, label in entries if near and label.casefold().startswith(typed)])
+    if len(fits) != 1:
+        return verdict("ask" if fits else "none", options=fits)
+    left_out = f"all but {dict(entries)[fits[0]]}".casefold() in said.casefold()
+    return verdict("left_out" if left_out else "sure", fits[0])
+
+
+def watched(source, calls):
+    """A ledger or a directory that writes down what it is asked for, in the order it is asked."""
+    class Watched:
+        def __getattr__(self, name):
+            async def call(*args, **asked):
+                calls.append((name, args, asked))
+                return await getattr(source, name)(*args, **asked)
+            return call
+    return Watched()
+
+
 def reports_over(store, **given):
     given = {"reach_of": REACH, "rules": RULES, "tz_name": "UTC", "people": People(), "rooms": Rooms(),
              "room_prefix_of": lambda t, r: f"{t}/room/{r.group_id}/", "clock": lambda: NOW, **given}

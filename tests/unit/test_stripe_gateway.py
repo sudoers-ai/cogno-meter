@@ -503,8 +503,10 @@ async def test_nothing_is_read_from_a_body_whose_signature_failed(sdk, caplog):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("settings,body,error", [
-    ({"webhook_secret": ""}, b"{}", "RuntimeError"), ({"api_key": ""}, b"{}", "RuntimeError"),
-    ({}, SECRET.encode(), "JSONDecodeError")], ids=["no secret", "no key", "not json"])
+    ({"webhook_secret": ""}, b"{}", "RuntimeError"), ({"webhook_secret": " "}, b"{}", "RuntimeError"),
+    ({"webhook_secret": "\t\n"}, b"{}", "RuntimeError"), ({"api_key": ""}, b"{}", "RuntimeError"),
+    ({}, SECRET.encode(), "JSONDecodeError")],
+    ids=["no secret", "a space", "a tab and a line break", "no key", "not json"])
 async def test_every_event_that_is_not_answered_leaves_a_trace(sdk, caplog, settings, body, error):
     """The provider gives up after a few days, and this line is then all there is. The class is
     enough to act on; the text can be somebody else's."""
@@ -516,9 +518,11 @@ async def test_every_event_that_is_not_answered_leaves_a_trace(sdk, caplog, sett
 
 
 @pytest.mark.asyncio
-async def test_without_a_webhook_secret_nothing_is_accepted(sdk):
+@pytest.mark.parametrize("blank", ["", " ", "\t\n", None],
+                         ids=["empty", "a space", "a tab and a line break", "not given"])
+async def test_without_a_webhook_secret_nothing_is_accepted(sdk, blank):
     with pytest.raises(RuntimeError, match="^the Stripe webhook secret is not configured$"):
-        await parse("invoice.payment_failed", {}, webhook_secret="")
+        await parse("invoice.payment_failed", {}, webhook_secret=blank)
     assert sdk.calls == []
 
 

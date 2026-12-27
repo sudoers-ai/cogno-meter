@@ -11,6 +11,9 @@ figures or only the caller's own; anything it does not say clearly is a refusal.
 model writes: they narrow a report, and never say who asked. ``None`` in both is the only way to ask for the
 company as a whole: a blank one is refused.
 
+Which rooms a company has is told to who sees everybody. A caller who sees only their own figures asks among
+the rooms they used in that window, and every other name ends in one sentence, after the same reads.
+
 **Which window.** The header of every figure names the stretch it was added up over. The reports about one
 person that are not a cut add up their whole history, because that is what the ledger answers for one
 person, and they say so beside the window that was asked for.
@@ -41,7 +44,8 @@ from cogno_meter.reports.cuts import (DEFAULT_GRANULARITY, DEFAULT_MESSAGE_LINES
                                       MODEL_SPLIT_CUTS, SERIES_BY, LineNames, ReportLabels, adds_up,
                                       models_only, person_name, point_of, remainder, render, same_figures)
 from cogno_meter.reports.figures import NUMBERS_EN, check_style, count, money, spent
-from cogno_meter.reports.names import ASK, SURE, Found, NameSearchFailed, SearchName, find_by_name
+from cogno_meter.reports.names import (ASK, LEFT_OUT, SURE, Found, NameSearchFailed, SearchName,
+                                       find_by_name, same_name)
 from cogno_meter.reports.windows import (COST_WINDOWS, MAX_WINDOW_DAYS, CostWindow, bucket_bounds,
                                          is_yet_to_come, period_cutoff, period_label, resolve_cost_window,
                                          resolve_explicit_window, whole_history_note,
@@ -53,6 +57,11 @@ logger = logging.getLogger(__name__)
 TOP_SPENDERS = 5
 #: How many registered names a sentence lists.
 MAX_LISTED_ROOMS = 10
+#: How many names the question about a person offers.
+MAX_OFFERED_PEOPLE = 3
+#: How many rooms of their own a question is compared with, for who sees only their own figures. It is a
+#: constant: a cap that followed the number of registered rooms would tell it.
+MAX_OWN_ROOMS = 1000
 #: The code inside the one sentence a failed read answers with.
 COST_READ_FAILED = "cost_read_failed"
 _DAY_S = 86_400.0
@@ -82,6 +91,12 @@ _NOT_OF_THOSE_DAYS = ("Not available: that report cannot be narrowed to those da
 _NO_LEDGER = "Fine-grained token ledger (UsageEventStore) is not configured."
 _NO_ROOMS = "Not available: groups are not readable here."
 _ROOMS_UNREAD = "Not available: the registered groups could not be read."
+# The caller may see only their own figures, and what they typed is not the name of a room they used in that
+# window. One sentence for a wrong name, a near one, a name two rooms have, a company with no room and a room
+# they did not use: it is true of them all, and does not say which it was.
+_NOTHING_OF_YOURS = ("Not available: there is nothing to show you for that group name in this period. The "
+                     "name may not be the registered one, or you may have no AI usage of your own there. Ask "
+                     "for ONE group, by its name exactly as it is registered.")
 _PEOPLE_UNREAD = "Not available: the people of this company could not be read, so nobody was looked up."
 _SEARCH_FAILED = "Not available: the name could not be looked up."
 _FROM_FIRST_TURN = "the acquisition vs service split is measured from this contact's first turn"
@@ -186,7 +201,8 @@ class CostReports:
       what the sessions of a room start with, for the reports of one room.
     * ``search_name``, ``search_room_name``: how near the typed name of a person, and of a room, may be
       (:mod:`cogno_meter.reports.names`). Two, because the near name of a room is a slip of the finger and
-      the near name of a person may be somebody else.
+      the near name of a person may be somebody else. ``near=False`` tells them that who asks sees only
+      their own figures.
     * ``onboarded_at_of(tenant_id, identity_id)``: the instant a contact became a customer, or ``None``.
     * ``clock``, ``numbers``, ``labels``: the instant a window is measured from, how the figures are
       written, and the words used where there is no name.
@@ -198,7 +214,8 @@ class CostReports:
       reader of a report is often a language model.
     * ``unread_directory_is_empty``: a directory or an entry date that could not be read counts as one that
       is empty. Unsafe: a store that is down is then reported as "nobody by that name" and "no groups".
-    * ``list_rooms_when_unknown``: a room name nobody has is answered with the names that are registered."""
+    * ``list_rooms_when_unknown``: a room name nobody has is answered, to who sees everybody, with the names
+      that are registered."""
 
     def __init__(self, ledger: "Optional[SpendReads]", *, reach_of: "Optional[ReachOf]",
                  rules: LedgerRules, tz_name: "Union[str, Callable[[], str]]",
@@ -296,8 +313,9 @@ class CostReports:
         ``more`` is what the lines left out add up to, and ``series_more`` the same of the parts of a line.
 
         ``date_from`` and ``date_to`` win over ``period``, and ``period`` over ``period_days``. Every window
-        ends today: ``last_day`` is never a day that has not come yet. ``group`` is
-        the registered name of one room, and ``group_said`` what the person wrote, for ``search_name``."""
+        ends today: ``last_day`` is never a day that has not come yet. ``group`` is the registered name of one
+        room, and ``group_said`` what the person wrote, for ``search_room_name``. A room which that search says
+        was left out is not read; without it nobody reads the sentence."""
         try:
             scope = await self._admit(tenant_id, role, caller_id, user_id, person)
             if isinstance(scope, ReportAnswer):
@@ -309,22 +327,25 @@ class CostReports:
             if wrong is not None:
                 return wrong
             ledger = self._store()
-            wanted = text_of(group)
+            one_room = _is_asked_for(group)                # a blank name is one nobody has
+            by_room = one_room or cut in GROUP_GRANULARITIES
+            registry = self._rooms if by_room else None
+            if by_room and registry is None:
+                return refused(_NO_ROOMS)
+            window = self._window(period, period_days, date_from, date_to, self._clock())
+            if isinstance(window, ReportAnswer):           # before a room is read
+                return window
             prefix: Optional[str] = None
             room_names: "Optional[dict[str, str]]" = None
-            if _is_asked_for(group) or cut in GROUP_GRANULARITIES:
-                if self._rooms is None:
-                    return refused(_NO_ROOMS)
-                rooms = await self._registered_rooms(scope.tenant_id, self._rooms)
-                if _is_asked_for(group):                   # a blank name is one nobody has
-                    resolved = self._prefix_of_room(scope.tenant_id, wanted, group_said, rooms)
+            if registry is not None:
+                rooms = await self._registered_rooms(scope.tenant_id, registry)
+                if one_room:
+                    resolved = await self._prefix_of_room(ledger, scope, window, text_of(group), group_said,
+                                                          rooms)
                     if isinstance(resolved, ReportAnswer):
                         return resolved
                     prefix = resolved
                 room_names = rooms if rooms is None else {i: str(r.name or "") for i, r in rooms.items()}
-            window = self._window(period, period_days, date_from, date_to, self._clock())
-            if isinstance(window, ReportAnswer):
-                return window
             cap = whole(limit) or 0
             if cap <= 0:
                 cap = DEFAULT_MESSAGE_LINES if cut == "message" else MAX_COST_LINES
@@ -333,6 +354,8 @@ class CostReports:
                 data = await self._read(*asked)
             except _OpenSum:                               # written to in the middle of the read: once more
                 data = await self._read(*asked)
+            if one_room and not scope.everyone and not data["total"]["calls"]:
+                return refused(_NOTHING_OF_YOURS)
             return measured(render(data, self._numbers), data)
         except _NoLedger:
             return unread(_NO_LEDGER)
@@ -360,34 +383,38 @@ class CostReports:
         if any(given is not None and not text_of(given) for given in (user_id, person)):
             return refused(_BLANK_PERSON)
         if not named and person is not None:
-            named = await self._person_named(tenant_id, text_of(person))
+            named = await self._person_named(tenant_id, text_of(person), near=reach is Reach.EVERYONE)
         if reach is Reach.OWN:
             return _Scope(tenant_id, False, own) if named in ("", own) else refused(_OWN_COSTS_ONLY)
         return named if isinstance(named, ReportAnswer) else _Scope(tenant_id, True, named or None)
 
-    async def _person_named(self, tenant_id: str, name: str) -> "Union[str, ReportAnswer]":
+    async def _person_named(self, tenant_id: str, name: str, *, near: bool) -> "Union[str, ReportAnswer]":
         people = await self._names_of_people(tenant_id)
         if people is None:
             return unread(_PEOPLE_UNREAD)
-        found = self._find(self._search_name, name, list(people.items()))
+        found = self._find(self._search_name, name, list(people.items()), near=near)
         if isinstance(found, ReportAnswer):
             return found
         if found.outcome == SURE:
             return found.id
-        if found.outcome != ASK:
+        written = _written(found.options)
+        offered = list(dict.fromkeys(written))
+        if not offered:
             return refused("Not available: no one by that name was found. Give the exact name or the "
                            "user_id.")
-        if len(found.options) > 1:
+        # one name that several people have is no choice to offer, and neither is the name that was typed
+        if len(offered) > MAX_OFFERED_PEOPLE or (len(written) > 1 and (
+                len(offered) == 1 or any(same_name(label, name) for label in offered))):
             return refused("Not available: more than one person matches that name — narrow it, or give "
                            "the user_id.")
-        return refused(f"Not available: no one has exactly that name. The closest is "
-                       f"{_listed(found.options)}: ask whether that is the person.")
+        return refused(f"Not available: No exact match for {echo(name)!r}. Did you mean "
+                       f"{', '.join(offered)}? Confirm with the user — do not guess.")
 
     @staticmethod
-    def _find(search_name: "Optional[SearchName]", name: str, entries: "list[tuple[str, str]]",
-              said: str = "") -> "Union[Found, ReportAnswer]":
+    def _find(search_name: "Optional[SearchName]", name: str, entries: "list[tuple[str, str]]", *,
+              near: bool, said: str = "", rooms: bool = False) -> "Union[Found, ReportAnswer]":
         try:
-            return find_by_name(name, entries, search_name, said=said)
+            return find_by_name(name, entries, search_name, said=said, near=near, rooms=rooms)
         except NameSearchFailed as exc:
             logger.warning("event=report_name_search_failed error=%s", exc.error_class)
             return unread(_SEARCH_FAILED)
@@ -418,22 +445,46 @@ class CostReports:
                        type(exc).__name__)
         return {} if self._unread_is_empty else None
 
-    def _prefix_of_room(self, tenant_id: str, name: str, said: str,
-                        rooms: "Optional[dict[str, Any]]") -> "Union[str, ReportAnswer]":
-        """What the sessions of the room called ``name`` start with."""
+    @staticmethod
+    async def _rooms_used(ledger: SpendReads, scope: _Scope, window: CostWindow,
+                          rooms: "dict[str, Any]") -> "dict[str, Any]":
+        """Of ``rooms``, the ones where the person of ``scope`` has usage of their own in ``window``. It is
+        one read, whatever was typed and however many rooms there are."""
+        own = await ledger.spend_breakdown(
+            scope.tenant_id, granularity="group", since=window.since, until=window.until,
+            tz_name=window.tz_name, identity_id=scope.identity_id, room_prefix=None, limit=MAX_OWN_ROOMS)
+        used = {group.key for group in own.groups}
+        return {room_id: room for room_id, room in rooms.items() if room_id in used}
+
+    async def _prefix_of_room(self, ledger: SpendReads, scope: _Scope, window: CostWindow, name: str,
+                              said: str, rooms: "Optional[dict[str, Any]]") -> "Union[str, ReportAnswer]":
+        """What the sessions of the room called ``name`` start with.
+
+        For who sees only their own figures the rooms they did not use are dropped before any name is
+        compared, and everything but a sure one is the same answer: a search that failed too, because a
+        sentence of its own would say that this name is not like the others."""
         if self._room_prefix_of is None:
             return refused(_NO_ROOMS)
         if rooms is None:
             return unread(_ROOMS_UNREAD)
-        found = self._find(self._search_room_name, name,
-                           [(i, str(r.name or "")) for i, r in rooms.items()], text_of(said))
-        if isinstance(found, ReportAnswer):
-            return found
-        if found.outcome == SURE:
-            prefix = self._room_prefix_of(tenant_id, rooms[found.id])
+        if not scope.everyone:
+            rooms = await self._rooms_used(ledger, scope, window, rooms)
+        found = self._find(self._search_room_name, name, [(i, str(r.name or "")) for i, r in rooms.items()],
+                           near=scope.everyone, said=text_of(said), rooms=True)
+        if isinstance(found, Found) and found.outcome == SURE:
+            prefix = self._room_prefix_of(scope.tenant_id, rooms[found.id])
             if not text_of(prefix):                        # a blank one is every session of the company
                 raise _Unusable
             return prefix
+        if not scope.everyone:
+            return refused(_NOTHING_OF_YOURS)
+        if isinstance(found, ReportAnswer):
+            return found
+        if found.outcome == LEFT_OUT:                      # its figures would be the opposite of the question
+            name = one_line(rooms[found.id].name or "").strip()
+            return refused(f"Not available: the user asked to leave «{name}» OUT. This report reads one "
+                           "group or all of them together, and cannot leave one out. Tell the user so, and "
+                           "ask which ONE group they want to see.")
         if len(found.options) > 1:
             return refused(f"Not available: several registered groups match that name: "
                            f"{_listed(found.options)}. Ask which one, by its registered name.")
@@ -687,9 +738,14 @@ def _figures(row: Any, *fields: str) -> "list[Any]":
     return [usable_number(getattr(row, name), name) for name in fields]
 
 
+def _written(names: "Sequence[str]") -> "list[str]":
+    """Registered names as a sentence writes them: each on one line, and none that is blank."""
+    return [name for name in (one_line(n).strip() for n in names) if name]
+
+
 def _listed(names: "Sequence[str]") -> str:
     """Registered names as a sentence lists them: each once, at most :data:`MAX_LISTED_ROOMS`."""
-    kept = [name for name in dict.fromkeys(one_line(n).strip() for n in names) if name]
+    kept = list(dict.fromkeys(_written(names)))
     return ", ".join(f"«{name}»" for name in kept[:MAX_LISTED_ROOMS])
 
 

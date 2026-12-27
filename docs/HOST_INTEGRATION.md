@@ -383,6 +383,8 @@ What is left to the host is authorization, and it cannot be skipped:
   that was settled before its subscription was. Each is logged first as `stripe_webhook_refused`, which is
   the only trace if the provider gives up. Watch that line: a request that is not the provider's shows
   there too, as a `SignatureVerificationError`, and so does every event when the signing secret is wrong.
+  A blank secret, spaces included, stops nothing and logs nothing at start-up: every event is then refused,
+  as a `RuntimeError`.
 
 A checkout returns the browser to `billing_page` with `?success=true&session_id=…`. Posting that id to
 `verify_checkout` applies the plan at once; the webhook then repeats the same event, harmlessly. The
@@ -575,7 +577,7 @@ Give `CostReports`:
 | `reach_of` | whose figures a role sees: `Reach.EVERYONE`, `Reach.OWN`, or nothing |
 | `tz_name` | the zone a day is read in; a callable is asked on every report |
 | `people`, `rooms`, `room_prefix_of` | the names behind the ids, and what the sessions of a room start with |
-| `search_name`, `search_room_name` | how near a typed name may be; without them only an equal name |
+| `search_name`, `search_room_name` | how near a typed name may be, and which room a sentence leaves out; without them only an equal name, and nobody reads the sentence |
 
 **Who is asking comes from your session.** `tenant_id`, `role`, `caller_id` and `in_shared_room` are never
 filled from what a model wrote. `user_id`, `person` and `group` are, and they only narrow a report.

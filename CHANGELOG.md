@@ -38,6 +38,7 @@
     later (a bank slip) gives it then; a free trial and a discount of the whole price give it at once.
   - A webhook the provider has to send again raises, and is logged first (`stripe_webhook_refused`): a bad
     signature, a subscription that cannot be read, a payment that cleared before its subscription changed.
+  - A webhook secret made of spaces is no secret: it is refused as not configured, like an empty one.
   - `read_subscription` answers the subscription's status, plan, period and pending cancellation as Stripe
     has them now, stamped with the time it asked. An invoice too long for its webhook changes nothing.
   - A provider that says nothing holds an event for ten seconds and no more (`ANSWER_WITHIN`). What is read
@@ -88,6 +89,14 @@
     blank `user_id` or `person` is refused.
   - So is one asked for about a group or about some days: a report that cannot be narrowed to them says so, and
     never answers with the whole company's.
+  - Who sees only their own figures does not learn which rooms the company has: a group is looked for among
+    the rooms they used in that window, and any other name gets one sentence, after the same reads.
+  - A group that the person asked to leave out is not the one that is read, by its name or by its id, when the
+    search for a room reads the sentence and answers `LEFT_OUT`. Nor is one asked for by its id, when that
+    search does not find it by its own name. Without that search nobody reads the sentence, and the group is
+    read.
+  - For who sees everybody, a name that is only near somebody's is answered with a question that names up to
+    three people.
   - A read that failed has the status `UNREAD` and no figures, never a zero. So has a cut whose lines cannot
     make its total, after a second reading: a turn may be written in the middle of the first.
   - What is left out is said: the lines past the limit (`more`) and the parts of a line past it
@@ -105,6 +114,10 @@
 
 ### Changed
 
+- **A search for a name handed to the reports is called with `near`** (`SearchName`), and has to take it:
+  `search_name(query, entries, said=..., near=...)`. It is `True` for who sees everybody and `False` for who
+  sees only their own figures, and then only a whole registered name, or an id, may be `"sure"`. A search
+  that does not take it is a search that failed, so it finds nobody.
 - **`Subscription.monthly_token_limit` defaults to `None`, and no longer to `0`.** `0` is read as "no
   monthly quota", so a subscription that declared nothing was an unlimited one. `None` is an allowance
   nobody stated: `evaluate_budget` refuses it, and a gate of your own takes the plan's. A durable store

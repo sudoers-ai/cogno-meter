@@ -56,8 +56,10 @@ An answer carries its **status**:
 1. **One company per report.** `tenant_id` is required, and a blank one is refused. A room, a person or a
    profile that comes back from a store as another company's is dropped or fails the read.
 2. **`reach_of` opens, and nothing else does.** `Reach.EVERYONE` shows the company and each person in it;
-   `Reach.OWN` shows only the rows of `caller_id`, and refuses a question that names anybody else. No
-   check, a check that raises and any other answer refuse.
+   `Reach.OWN` shows only the rows of `caller_id`, and refuses a question that names anybody else. It does not
+   tell which rooms the company has either: a `group` is looked for among the rooms they used in that window,
+   and a wrong name, a near one, a name that two rooms have and a room they did not use end in one sentence,
+   after the same reads. No check, a check that raises and any other answer refuse.
 3. **`caller_id` comes from your session.** `user_id` and `person` are arguments a model writes. `None`, the
    default of both, is the company as a whole; a blank one is `REFUSED`. A tool whose schema fills an argument
    the model left out with `""` turns it into `None` before it asks.
@@ -83,12 +85,39 @@ An answer carries its **status**:
 | --- | --- | --- |
 | `raw_ids` | `False` | The ids of people, conversations and rooms are printed. Over a messaging channel they are phone numbers and chat addresses. |
 | `unread_directory_is_empty` | `False` | A directory that is down reads as one with nobody in it. |
-| `list_rooms_when_unknown` | `False` | A room name nobody has is answered with the names that are registered. |
+| `list_rooms_when_unknown` | `False` | A room name nobody has is answered with the names that are registered, to who sees everybody. |
 
 Without `search_name` only an equal name finds a person, and without `search_room_name` only an equal name
-finds a room. Each is `search(query, [(id, label), ...], said="")` and answers an object with an `outcome`
-(`"sure"` with `chosen.id`, `"ask"` with `options`, or `"none"`). An answer that names nobody on the list is
-a failed search, not a "nobody by that name".
+finds a room. Each is called as `search(query, [(id, label), ...], said=..., near=...)`, and answers an object
+with an `outcome`:
+
+| `outcome` | What it says | What comes with it |
+| --- | --- | --- |
+| `"sure"` | This is the one. | `chosen.id` |
+| `"ask"` | One of these, or something near them: ask. | `options`, each with its `id` |
+| `"left_out"` | Every room that fits is one the person asked to leave out ("everything but the ovens"). It comes before `"ask"`: two rooms of one name are left out together. | `chosen.id`, of any of them |
+| `"none"` | Nobody has that name. It never stands for a room that was left out, whoever asks. | |
+
+An answer that names nobody on the list is a failed search, not a "nobody by that name". So is a
+`"left_out"` in the search of a person. For who sees only their own figures a search for a room that failed
+ends in that same one sentence, and the log says that it failed (`report_name_search_failed`).
+
+- **`near` says how near a name may be, and it depends on who asks.** It is `True` for who sees everybody. It
+  is `False` for who sees only their own figures: then only a whole registered name, or an id, may be
+  `"sure"`. A first name that finds somebody says that nobody else has it.
+- **`said` is what the person wrote**, for the search of a room; it is blank for a person. Only your search
+  reads it: **without `search_room_name`, or with one that does not look at `said`, a room is read even when the
+  sentence leaves it out.** A room that the sentence leaves out is `"left_out"` whatever `near` is, and with
+  that answer it is not read. Its id does not get around that: a room found by its id is asked about once, by
+  its registered name and with no other room of that name on the list. `"left_out"` is the answer that counts
+  there, and an answer that does not have that room (`"none"`, or another one) is a search that failed. An
+  `"ask"` that offers that room says that it was not left out, and it is read: never offer one that was.
+- An `"ask"` about people names them, up to three. When there are more, when one name is all there is and
+  several people have it, or when several are offered and the name that was typed is one of them, the answer
+  asks for a narrower name or the id. One person alone is always offered by name, so answer `"sure"`, and not
+  `"ask"`, when it is their whole name that was typed.
+- **The rooms somebody used are read with the `group` cut**, so the question about a room of who sees only
+  their own figures needs `LedgerRules.rooms`, whatever cut it asks for. Without it the answer is `UNREAD`.
 
 ## A question a model asked
 

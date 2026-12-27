@@ -126,5 +126,5 @@ with the code, both ways.
 | `cost_report_failed` | `error` | the ledger refused a read, or answered something that is no amount; the report has no figures |
 | `report_last_day_unread` | `error` | the spend of the last 24 hours could not be read; its line says so and the rest of the summary stands |
 | `report_directory_unread` | `directory`, `error` | `people`, `rooms` or `entry_date` could not be read; a name is written as not read, and a search by name is not answered |
-| `report_name_search_failed` | `error` | the search for a typed name failed, or named nobody on the list; nobody was looked up |
+| `report_name_search_failed` | `error` | the search for a typed name failed, named nobody on the list, or did not find a room by the name it is registered with; nobody was looked up |
 | `trail_report_failed` | `error` | the audit trail could not be read, or answered with a row of another company; nothing of it is shown |
