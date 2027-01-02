@@ -40,6 +40,7 @@ def whole(value: Any) -> Optional[int]:
         return None
 
 
+# The same fold as `cogno_homeo.vocabulary.text.fold`.
 def fold(text: "Optional[str]") -> str:
     """Without accents and without case, so that a word is found however it was typed."""
     apart = unicodedata.normalize("NFKD", text or "")
